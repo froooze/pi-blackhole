@@ -6,6 +6,8 @@ import {
 } from "../src/hooks/before-compact.js";
 import { projectAppendOnlyContext } from "../src/core/compaction-chain.js";
 import { isPiVccCompactionDetailsV2 } from "../src/details.js";
+import { assignAliasesForSelection, buildAliasMap, foldLedger } from "../src/om/ledger/index.js";
+import { buildGlobalIndexById } from "../src/core/global-indices.js";
 
 const decisions = vi.hoisted<any[]>(() => []);
 vi.mock("../src/om/debug-log.js", () => ({
@@ -757,10 +759,15 @@ describe("bounded memory and useful rebase provider simulation", () => {
       sourceEntryIds: ["source"],
       tokenCount: 100,
     }));
+    // Cite a support id outside the recorded observations on purpose: every
+    // fixture observation is high-relevance, so a live citation would make
+    // all 20 fat reflections priority (#208 tiering), overflow the
+    // 8000-token pool, and append the priority notice to the trailing suffix
+    // this test pins. Ordinary citations keep it about append/rebase plumbing.
     const reflections = Array.from({ length: 20 }, (_, i) => ({
       id: (i + 1000).toString(16).padStart(12, "0"),
       content: `REF ${i} ` + "y".repeat(3000),
-      supportingObservationIds: [observations[0].id],
+      supportingObservationIds: ["cccccccccccc"],
       tokenCount: 10,
     }));
     let branch: any[] = withParents([
@@ -833,21 +840,40 @@ describe("bounded memory and useful rebase provider simulation", () => {
       expect(result.compaction.details.version).toBe(2);
       const details = result.compaction.details;
       const memory = details["om.folded"];
+      const aliasMap = assignAliasesForSelection(
+        buildAliasMap(branch as any[]),
+        memory.reflections,
+        memory.observations,
+      );
+      const renderContext = {
+        aliasById: aliasMap.byId,
+        observationById: foldLedger(branch as any[]).observationsById,
+        indexByEntryId: buildGlobalIndexById(branch),
+        lineageEntryIds: new Set(branch.map((entry: any) => entry.id)),
+      };
       const observationTokens = estimateStringTokens(
-        memory.observations.map(observationToSummaryLine).join("\n"),
+        memory.observations
+          .map((observation: any) => observationToSummaryLine(observation, renderContext))
+          .join("\n"),
       );
       const reflectionTokens = estimateStringTokens(
-        memory.reflections.map(reflectionToSummaryLine).join("\n"),
+        memory.reflections
+          .map((reflection: any) => reflectionToSummaryLine(reflection, renderContext))
+          .join("\n"),
       );
       expect(observationTokens).toBeLessThanOrEqual(20000);
       expect(reflectionTokens).toBeLessThanOrEqual(8000);
       expect(memory.observations.length).toBeGreaterThan(0);
       expect(memory.reflections.length).toBeGreaterThan(0);
       expect(
-        result.compaction.summary.endsWith(renderSummary(memory.reflections, memory.observations)),
+        result.compaction.summary.endsWith(
+          renderSummary(memory.reflections, memory.observations, undefined, renderContext),
+        ),
       ).toBe(true);
       expect(
-        details.trailingSummary.endsWith(renderSummary(memory.reflections, memory.observations)),
+        details.trailingSummary.endsWith(
+          renderSummary(memory.reflections, memory.observations, undefined, renderContext),
+        ),
       ).toBe(true);
       branch = withParents([
         ...branch,
@@ -874,7 +900,9 @@ describe("bounded memory and useful rebase provider simulation", () => {
       expect(
         messages.filter((message: any) => message.customType === "blackhole-compaction-tail"),
       ).toHaveLength(1);
-      expect(JSON.stringify(provider).split(memory.reflections[0].id)).toHaveLength(2);
+      const firstAlias = renderContext.aliasById.get(memory.reflections[0].id);
+      expect(JSON.stringify(provider)).not.toContain(memory.reflections[0].id);
+      expect(JSON.stringify(provider)).toContain(`[${firstAlias}`);
       starts.push(details.chainStart);
       evidence.push({
         decision: decisions.at(-1),
@@ -1060,18 +1088,16 @@ describe("append reflection annotations", () => {
   }
   it("retires the superseded reflection line from the new trailing summary", () => {
     const { first, second } = twoCompactions();
-    const line = (summary: string) =>
-      summary.split("\n").find((text) => text.startsWith("[aaaaaaaaaaaa]"));
+    const line = (summary: string, alias: string) =>
+      summary.split("\n").find((text) => text.startsWith(`[${alias}]`));
     expect({
-      before: line(first.compaction.details.trailingSummary),
-      after: line(second.compaction.details.trailingSummary),
-      newer: second.compaction.details.trailingSummary
-        .split("\n")
-        .find((text: string) => text.startsWith("[bbbbbbbbbbbb]")),
+      before: line(first.compaction.details.trailingSummary, "m1"),
+      after: line(second.compaction.details.trailingSummary, "m1"),
+      newer: line(second.compaction.details.trailingSummary, "m2"),
     }).toEqual({
-      before: "[aaaaaaaaaaaa] 2026-10-03 10:00 tests failing",
+      before: "[m1] 2026-10-03 10:00 tests failing",
       after: undefined,
-      newer: "[bbbbbbbbbbbb] 2026-10-03 14:20 tests pass (supersedes aaaaaaaaaaaa)",
+      newer: "[m2] 2026-10-03 14:20 tests pass (supersedes m1)",
     });
   });
   it("preserves original immutable segment after superseding reflection", () => {
@@ -1119,5 +1145,169 @@ describe("annotated compaction cap", () => {
       ]),
     );
     expect(result.compaction.details["om.folded"].reflections).toHaveLength(1);
+  });
+});
+
+describe("priority overflow note (#208)", () => {
+  it("reports a priority reflection that cannot fit the pool in the compaction output", () => {
+    const { invoke } = createHarness({
+      memory: true,
+      reflectionsPoolMaxTokens: 11,
+    });
+    const obsHigh = {
+      id: "0a0a0a0a0a0a",
+      content: "User decided: do not publish the test draft",
+      timestamp: "2026-11-01",
+      relevance: "high",
+      sourceEntryIds: ["m1"],
+      tokenCount: 10,
+    };
+    const fatRef = {
+      id: "0b0b0b0b0b0b",
+      content: `fat restriction ${"x".repeat(400)}`,
+      supportingObservationIds: [obsHigh.id],
+      tokenCount: 10,
+    };
+    const smallRef = {
+      id: "0c0c0c0c0c0c",
+      content: "C",
+      supportingObservationIds: ["cccccccccccc"],
+      tokenCount: 1,
+    };
+    const result = invoke(
+      event([
+        msg("m1", "user", "source"),
+        {
+          type: "custom",
+          id: "obs",
+          customType: "om.observations.recorded",
+          data: { observations: [obsHigh], coversUpToId: "m1" },
+        },
+        {
+          type: "custom",
+          id: "refs",
+          customType: "om.reflections.recorded",
+          data: { reflections: [fatRef, smallRef], coversUpToId: "m1" },
+        },
+        msg("m2", "assistant", "done"),
+        msg("m3", "user", "keep"),
+        msg("m4", "assistant", "tail"),
+      ]),
+    );
+    const memory = result.compaction.details["om.folded"];
+    expect(memory.reflections.map((r: any) => r.id)).toEqual([smallRef.id]);
+    expect(result.compaction.summary).toContain("Priority memory notice");
+    expect(result.compaction.summary).toContain(`[${fatRef.id}]`);
+  });
+});
+
+describe("sticky alias integration", () => {
+  it("keeps aliases stable across three compactions and never rewrites older summaries", () => {
+    const o1 = {
+      id: "111111111111",
+      timestamp: "2026-10-03 10:00",
+      relevance: "high",
+      content: "first observation",
+      sourceEntryIds: ["s1"],
+      tokenCount: 4,
+    };
+    const o2 = {
+      id: "222222222222",
+      timestamp: "2026-10-03 11:00",
+      relevance: "medium",
+      content: "second observation",
+      sourceEntryIds: ["s3"],
+      tokenCount: 4,
+    };
+    const o3 = {
+      id: "333333333333",
+      timestamp: "2026-10-03 12:00",
+      relevance: "medium",
+      content: "third observation",
+      sourceEntryIds: ["s5"],
+      tokenCount: 4,
+    };
+    const r1 = {
+      id: "aaaaaaaaaaaa",
+      content: "first reflection",
+      supportingObservationIds: [o1.id, o2.id],
+      tokenCount: 4,
+    };
+    const r2 = {
+      id: "bbbbbbbbbbbb",
+      content: "second reflection",
+      supportingObservationIds: [o2.id, o3.id],
+      tokenCount: 4,
+    };
+    const omObservation = (id: string, observations: any[], source: string) => ({
+      id,
+      type: "custom",
+      customType: "om.observations.recorded",
+      data: { observations, coversUpToId: source },
+    });
+    const omReflection = (id: string, reflections: any[], source: string) => ({
+      id,
+      type: "custom",
+      customType: "om.reflections.recorded",
+      data: { reflections, coversUpToId: source },
+    });
+
+    const { invoke } = createHarness({ memory: true });
+    const firstBranch = [
+      omObservation("om1", [o1], "s1"),
+      msg("s1", "user", "first source"),
+      msg("s2", "assistant", "first answer"),
+      msg("k1", "user", "keep one"),
+      msg("k2", "assistant", "tail one"),
+    ];
+    const firstEvent = event(firstBranch);
+    firstEvent.preparation.firstKeptEntryId = "k1";
+    const first = invoke(firstEvent);
+    const firstSummary = first.compaction.summary;
+    expect(firstSummary).toContain("[m1 @ #0] 2026-10-03 10:00 [high] first observation");
+
+    const c1 = { id: "c1", type: "compaction", timestamp: 10, ...first.compaction };
+    const secondBranch = [
+      ...firstBranch,
+      c1,
+      msg("s3", "user", "second source"),
+      msg("s4", "assistant", "second answer"),
+      omObservation("om2", [o2], "s3"),
+      omReflection("omr1", [r1], "s4"),
+      msg("k3", "user", "keep two"),
+      msg("k4", "assistant", "tail two"),
+    ];
+    const secondEvent = event(secondBranch, firstSummary);
+    secondEvent.preparation.firstKeptEntryId = "k3";
+    const second = invoke(secondEvent);
+    const secondSummary = second.compaction.summary;
+    expect(secondSummary).toContain("[m1 @ #0] 2026-10-03 10:00 [high] first observation");
+    expect(secondSummary).toContain("[m2 @ #4] first reflection");
+    expect(secondSummary).toContain("[m3 @ #4] 2026-10-03 11:00 [medium] second observation");
+
+    const c2 = { id: "c2", type: "compaction", timestamp: 20, ...second.compaction };
+    const thirdBranch = [
+      ...secondBranch,
+      c2,
+      msg("s5", "user", "third source"),
+      msg("s6", "assistant", "third answer"),
+      omObservation("om3", [o3], "s5"),
+      omReflection("omr2", [r2], "s6"),
+      msg("k5", "user", "keep three"),
+      msg("k6", "assistant", "tail three"),
+    ];
+    const thirdEvent = event(thirdBranch, secondSummary);
+    thirdEvent.preparation.firstKeptEntryId = "k5";
+    const third = invoke(thirdEvent);
+    const thirdSummary = third.compaction.summary;
+
+    expect(thirdSummary).toContain("[m1 @ #0] 2026-10-03 10:00 [high] first observation");
+    expect(thirdSummary).toContain("[m2 @ #4] first reflection");
+    expect(thirdSummary).toContain("[m3 @ #4] 2026-10-03 11:00 [medium] second observation");
+    expect(thirdSummary).toContain("[m4 @ #8] second reflection");
+    expect(thirdSummary).toContain("[m5 @ #8] 2026-10-03 12:00 [medium] third observation");
+    expect(first.compaction.summary).toBe(firstSummary);
+    expect(second.compaction.summary).toBe(secondSummary);
+    expect(thirdSummary).not.toContain("[111111111111]");
   });
 });

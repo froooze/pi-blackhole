@@ -82,6 +82,44 @@ describe("V3 dropper agent", () => {
     expect(seenSessionId).toBe("session-abc");
   });
 
+  it("forwards cacheKey as the stream session id", async () => {
+    let seenSessionId: unknown;
+    const loop = fakeAgentLoop((_prompts, _context, config) => {
+      seenSessionId = config.sessionId;
+    });
+
+    await runDropper({ ...baseArgs, agentLoop: loop, cacheKey: "om:dropper:session-abc" });
+
+    expect(seenSessionId).toBe("om:dropper:session-abc");
+  });
+
+  it("prefers cacheKey over sessionId", async () => {
+    let seenSessionId: unknown;
+    const loop = fakeAgentLoop((_prompts, _context, config) => {
+      seenSessionId = config.sessionId;
+    });
+
+    await runDropper({
+      ...baseArgs,
+      agentLoop: loop,
+      sessionId: "raw-session",
+      cacheKey: "om:dropper:session-abc",
+    });
+
+    expect(seenSessionId).toBe("om:dropper:session-abc");
+  });
+
+  it("leaves sessionId unset when neither key is provided", async () => {
+    let seenSessionId: unknown = "sentinel";
+    const loop = fakeAgentLoop((_prompts, _context, config) => {
+      seenSessionId = config.sessionId;
+    });
+
+    await runDropper({ ...baseArgs, agentLoop: loop });
+
+    expect(seenSessionId).toBeUndefined();
+  });
+
   it("forwards cacheRetention to the agent loop config", async () => {
     let seenCacheRetention: unknown;
     const loop = fakeAgentLoop((_prompts, _context, config) => {
@@ -418,6 +456,24 @@ describe("V3 dropper agent", () => {
 });
 
 describe("dropper reflection annotation display", () => {
+  it("does not send reflection bodies when the projection is empty, but preserves coverage", async () => {
+    let text = "";
+    const loop = fakeAgentLoop((prompts) => {
+      text = prompts[0].content[0].text;
+    });
+    await runDropper({
+      model: reflectionTestModel,
+      apiKey: "test",
+      observations: [observation("bbbbbbbbbbbb", { tokenCount: 100 })],
+      reflections: [reflection("aaaaaaaaaaaa", ["bbbbbbbbbbbb"], { content: "OMITTED-EVIDENCE" })],
+      reflectionContext: "",
+      budgetTokens: 20,
+      agentLoop: loop,
+    });
+    expect(text).not.toContain("OMITTED-EVIDENCE");
+    expect(text).toContain("[coverage: partial]");
+  });
+
   it.each([true, false])("renders timestamps=%s without changing coverage", async (enabled) => {
     const { makeReflectionRenderer } = await import("../src/om/ledger/index.js");
     let text = "";

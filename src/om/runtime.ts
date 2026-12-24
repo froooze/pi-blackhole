@@ -12,6 +12,7 @@
 import { type Config, type ConfiguredModel, DEFAULTS, loadConfig } from "./config.js";
 import type { CompactionStats } from "../hooks/before-compact.js";
 import {
+  cooldownDurationMs,
   isCooldownActive,
   recordCooldown,
   expireCooldowns,
@@ -19,12 +20,7 @@ import {
   sanitizeCooldownReason,
   getCooldownEntry,
 } from "./cooldown.js";
-import {
-  isDeterministicError,
-  isRetryableError,
-  isLocalExecutionError,
-  isRequestLocalError,
-} from "./retryable-error.js";
+import { classifyCooldownCause, isDeterministicError } from "./retryable-error.js";
 import { readPendingCursors, writePendingCursors } from "./pending.js";
 import type { PendingOMState } from "./pending.js";
 import type { ModelRegistry, SessionShutdownEvent } from "@earendil-works/pi-coding-agent";
@@ -259,6 +255,10 @@ export class Runtime {
   lastCompactCancelled = false;
   /** Set after the first append-mode fallback warning; one signal per session. */
   appendFallbackNotified = false;
+  /** Issue #207: notice key of the last yield-to-Pi cooldown warning. One toast
+   *  per cooldown window instead of one per compaction attempt; a fresh window
+   *  (new expiry) announces again. */
+  yieldCooldownNoticeKey: string | undefined = undefined;
   /** In‑memory pipeline cursors — authoritative copy for gating decisions. */
   cursors: PipelineCursors = {};
   /** Session ID for which cursors have been loaded/validated.  Undefined until first load. */
@@ -305,6 +305,23 @@ export class Runtime {
     reason: "session:main",
   };
 
+  // ── Coalesced consolidation recheck (openspec fix-consolidation-lost-wakeup) ──
+  // One runtime-owned slot remembering that a due lifecycle trigger arrived
+  // while a pipeline was busy, so the trigger is not lost when that pipeline
+  // finishes. The slot is scoped to the session generation the request was
+  // made for; a fresh launch, session change, disposal or shutdown
+  // invalidates it. It grants exactly one re-entry through the launch policy —
+  // not an automatic retry loop.
+  private pendingConsolidationRecheck: {
+    generation: RuntimeGeneration;
+    run: () => void;
+  } | null = null;
+  // Set synchronously at session_shutdown entry, before the dedicated
+  // bounded shutdown observation runs, so a coalesced recheck can never race
+  // it (the shutdown observer does not set the busy flag). Cleared by the
+  // next startSession.
+  private consolidationShutdownSuppressed = false;
+
   guardShutdownContext(isActive: () => boolean): void {
     this.shutdownContextIsActive = isActive;
   }
@@ -332,6 +349,10 @@ export class Runtime {
    * torn-down session stay blocked).
    */
   startSession(sessionIdentity: string | undefined): void {
+    // A new session owns the runtime again: a coalesced recheck from the
+    // previous session is void, and regular scheduling is revived.
+    this.pendingConsolidationRecheck = null;
+    this.consolidationShutdownSuppressed = false;
     if (this.disposed) {
       this.disposed = false;
       this.lifecycleController = new AbortController();
@@ -514,6 +535,7 @@ export class Runtime {
     this.disposed = true;
     this.generation += 1;
     this.lifecycleController.abort();
+    this.pendingConsolidationRecheck = null;
     this.clearCompactionTimer();
     this.compactInFlight = false;
   }
@@ -1088,14 +1110,12 @@ export class Runtime {
   }
 
   /**
-   * Record a retryable error for a model.  The model must be one of the candidates
-   * (not the session model).  If it's the session model we don't cool it down.
+   * Record a failed model attempt for a candidate. The cause picks the policy:
+   * local, request-local and content-refusal failures stay in the current
+   * stage; transient network/overload/5xx failures use the short transient
+   * window; everything else uses `cooldownHours` (unknown included).
    *
-   * When cooldownHours is explicitly 0, the model is tracked in-memory for the
-   * current consolidation stage (no disk writes). Local execution errors/aborts
-   * and request-local size/option errors
-   * are also in-cycle only. Otherwise a persisted cooldown
-   * is recorded.
+   * `cooldownHours: 0` and `cooldownMinutesTransient: 0` are in-cycle only.
    */
   recordRetryableError(
     modelConfig: ConfiguredModel | undefined,
@@ -1106,11 +1126,9 @@ export class Runtime {
     // Thinking-only modifiers carry no identity to cool down; the session
     // model's deterministic errors are handled via recordDeterministicError.
     if (!hasModelIdentity(modelConfig)) return;
-    if (
-      modelConfig.cooldownHours === 0 ||
-      isLocalExecutionError(error) ||
-      isRequestLocalError(error)
-    ) {
+    const cause = classifyCooldownCause(error);
+    const durationMs = cooldownDurationMs(modelConfig, cause);
+    if (durationMs === undefined) {
       // In-memory only: skip this model for the rest of this stage.
       // No disk writes, no persistent cooldown.
       this.failedInCycle.add(modelKey(modelConfig));
@@ -1121,14 +1139,7 @@ export class Runtime {
     // down to a short `HTTP <status>` line, capped at ~200 chars, so the
     // cooldown log never stores a full page and the skip toast stays short.
     // recordCooldown re-sanitizes as defense-in-depth.
-    const brief = sanitizeCooldownReason(rawReason);
-    const causeClass = isDeterministicError(error)
-      ? "provider_configuration"
-      : isRetryableError(error) ||
-          /\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND)\b/.test(rawReason)
-        ? "provider_transient"
-        : "unknown";
-    recordCooldown(modelConfig, brief, stage, causeClass);
+    recordCooldown(modelConfig, sanitizeCooldownReason(rawReason), stage, cause);
   }
 
   /**
@@ -1152,7 +1163,8 @@ export class Runtime {
   ): void {
     const model = resolvedModel as { provider?: unknown; id?: unknown } | null | undefined;
     if (typeof model?.provider !== "string" || typeof model?.id !== "string") return;
-    if (isLocalExecutionError(error) || isRequestLocalError(error)) {
+    const cause = classifyCooldownCause(error);
+    if (cause === "local_execution" || cause === "request_local" || cause === "content_refusal") {
       this.skipFailedForCycle({ provider: model.provider, id: model.id });
       return;
     }
@@ -1266,15 +1278,71 @@ export class Runtime {
   }
 
   launchConsolidationTask(ctx: LaunchCtx, work: () => Promise<void>): Promise<void> {
+    // A fresh launch re-evaluates the branch itself, so it supersedes any
+    // inherited recheck request — and can never recursively consume one.
+    this.pendingConsolidationRecheck = null;
     this.consolidationInFlight = true;
     this.consolidationPhase = undefined;
     const promise = this.launchTrackedTask(ctx, "consolidation", work, () => {
       this.consolidationInFlight = false;
       this.consolidationPhase = undefined;
       if (this.consolidationPromise === promise) this.consolidationPromise = null;
+      // Busy flag, phase and tracked promise are clean: give a coalesced
+      // recheck (a due trigger that arrived while this pipeline was busy)
+      // exactly one re-entry through the launch policy.
+      this.consumePendingConsolidationRecheck();
     });
     this.consolidationPromise = promise;
     return promise;
+  }
+
+  /** Remember a due trigger that arrived while consolidation was busy. The
+   *  request is dropped unless its captured generation is still active; the
+   *  finishing pipeline consumes it after its cleanup and re-runs `run` once.
+   *  A request remembered during shutdown suppression is never stored. */
+  requestConsolidationRecheck(generation: RuntimeGeneration, run: () => void): void {
+    if (this.consolidationShutdownSuppressed) return;
+    if (!this.isGenerationActive(generation)) return;
+    this.pendingConsolidationRecheck = { generation, run };
+  }
+
+  /** Invalidate the remembered recheck (latest-trigger context decides). */
+  cancelPendingConsolidationRecheck(): void {
+    this.pendingConsolidationRecheck = null;
+  }
+
+  /** True between session_shutdown and the next session_start: no regular
+   *  consolidation may launch or be remembered in that window. */
+  isConsolidationShutdownSuppressed(): boolean {
+    return this.consolidationShutdownSuppressed;
+  }
+
+  /** Begin shutdown suppression synchronously (session_shutdown entry): all
+   *  regular coalesced rechecks are cancelled and none may be stored again
+   *  until the next session start. */
+  beginConsolidationShutdownSuppression(): void {
+    this.consolidationShutdownSuppressed = true;
+    this.pendingConsolidationRecheck = null;
+  }
+
+  private consumePendingConsolidationRecheck(): void {
+    const request = this.pendingConsolidationRecheck;
+    this.pendingConsolidationRecheck = null;
+    if (!request) return;
+    if (this.consolidationShutdownSuppressed) return;
+    // Disposal is covered here: isGenerationActive() is false once disposed.
+    if (!this.isGenerationActive(request.generation)) return;
+    try {
+      request.run();
+    } catch (error) {
+      // Keep callback failures visible even if a caller does not report them,
+      // without rejecting the finishing pipeline's tracked promise.
+      debugLog(
+        "consolidation.recheck_callback_error",
+        { errorMessage: String(error) },
+        this.config.debugLog === true,
+      );
+    }
   }
 
   recordConsolidationStageError(ctx: LaunchCtx, phase: ConsolidationPhase, error: unknown): string {

@@ -23,7 +23,7 @@ The config file must contain **valid JSON**. A trailing comma, partial write, or
   "compactionEngine": "blackhole", // "blackhole" | "pi-default"
   "tailBehavior": "minimal",   // "pi-default" | "minimal" | "unobserved"
   "contextPressureFallback": "off", // "off" | "vcc"
-  "showPreCompactionMessage": true, // Display-only copy of the newest dropped assistant output (max 16 KiB)
+  "showPreCompactionMessage": true, // Copy the latest assistant output only if dropped (max 16 KiB)
   "midRunCompaction": "off",    // "resume" | "pause" | "off" (default: off)
   "compactionSummaryMode": "default", // "default" | "append" (default: "default")
   "compactAfterTokens": 0,        // Explicit fixed threshold. 0 = not set (a ratio, reserve, or preset curve governs). Never exactly 81000 (legacy residue — dropped)
@@ -60,7 +60,7 @@ The config file must contain **valid JSON**. A trailing comma, partial write, or
   "reflectionsPoolMaxTokens": 8000, // Rendered reflection-line cap
   "observationsPoolTargetTokens": 10000, // Target after dropper prune (no-op)
   "reflectorInputMaxTokens": 80000, // Reflector prompt token cap
-  "dropperInputMaxTokens": 80000,  // Dropper prompt token cap
+  "dropperInputMaxTokens": 80000,  // Basis for dropper context budgets
   "observerChunkMaxTokens": 40000, // Max source tokens per observer chunk
   "observerPreambleMaxTokens": 0,  // Preamble budget (0 = auto 30% of chunk)
   "dropperPressureThreshold": 0.70, // Pool-pressure relief valve
@@ -130,6 +130,8 @@ Replaces the old `overrideDefaultCompaction`.
 | manual | (any) | skipped | Pi handles ✓ | blackhole handles |
 | off | (any) | skipped | Pi handles ✓ | blackhole handles |
 
+**Which model summarizes on a yield?** Whenever blackhole steps aside — the `pi-default` engine row above, `manual`/`off` `/compact`, or the defensive empty-summary decline — Pi's own summarizer runs on the **active session model** (the model selected in the session, resolved at request time when it is virtual/routed). No observational-memory worker model is ever used for that summary, and `sessionFallback` plus OM cooldown policy do not apply to it: the OM worker chain and Pi's summarizer are separate ownership domains. With `compactionEngine: "blackhole"` no model is called for the summary at all — it is deterministic VCC extraction plus the ledger projection. Each yield emits a `before_compact.yields_to_pi_summarizer` debug trace with the reason and session-model identity, and blackhole warns once per cooldown window when a yield heads into a session model inside one of its own persisted cooldown windows. If your session model is unavailable or must not be used for summarization, switch it (`/model`) or set `compactionEngine: "blackhole"`. A pi-side setting that pins a dedicated summarizer model does not exist today (a `compaction.model` proposal was declined upstream; a configurable compaction model/thinking level is under discussion in [earendil-works/pi#7553](https://github.com/earendil-works/pi/issues/7553) / [#11255](https://github.com/earendil-works/pi/pull/11255)), and blackhole deliberately does not substitute OM worker models into that call.
+
 ### `tailBehavior`
 
 Controls how much of the recent transcript stays *visible* after compaction. Only applies when `compactionEngine: "blackhole"`.
@@ -138,7 +140,7 @@ Controls how much of the recent transcript stays *visible* after compaction. Onl
 |-------|----------|
 | `"pi-default"` | Use Pi's `firstKeptEntryId` — respects Pi's `keepRecentTokens` (~20k tokens kept). Messages before Pi's cut are compiled into the summary and removed from view. |
 | `"minimal"` | Keep only the last user message, unless Pi provides a later safe split-turn boundary for an oversized current turn. Everything before the chosen boundary gets compiled and removed (default for both auto-triggered and manual `/blackhole`). When the live window has no user message after its first message (one long run), Pi's cut applies; with no usable Pi cut (for example overflow recovery that finds none), everything is compiled and no tail is kept. |
-| `"unobserved"` | Keep original context after completed observer coverage, backing up to a safe user-turn boundary. Unknown or incomplete coverage keeps extra context; an oversized protected tail defers compaction. Opt-in; default stays `"minimal"`. |
+| `"unobserved"` | Keep original context after completed observer coverage, backing up to a safe user-turn boundary. Unknown or incomplete coverage keeps extra context; an oversized protected tail defers compaction. During overflow recovery, a tool-safe intra-turn cut runs first; if it still selects nothing, the minimal tail cut is tried, and only then a yield to Pi's summarizer replaces the deferral. Opt-in; default stays `"minimal"`. |
 
 **Visual comparison:**
 
@@ -184,21 +186,21 @@ Default: `"off"`. Set `"vcc"` to bridge older retained context with a determinis
 
 ### `showPreCompactionMessage`
 
-Default `true`. After a successful Blackhole compaction, append a display-only copy of the **newest assistant output that the cut removed from view** so the terminal keeps showing the answer you were reading.
+Default `true`. After a successful Blackhole compaction, append a display-only copy of the **latest eligible assistant output**, but only if the cut removed it from view, so the terminal keeps showing the answer you were reading.
 
 | Value | Behavior |
 |-------|----------|
-| `true` | Copy up to 16 KiB of the newest dropped assistant text into a plain `blackhole-pre-compaction-output` session entry, rendered as `[Previous output — display only]` below the retained tail and above the compaction card. |
+| `true` | If the latest eligible assistant text was dropped, copy up to 16 KiB into a plain `blackhole-pre-compaction-output` session entry, rendered as `[Previous output — display only]` below the retained tail and above the compaction card. |
 | `false` | No copy; the compaction card appears alone (pre-0.5.x behavior). |
 
-The copy is **cosmetic**: Pi renders the entry but never sends it to the model (`sessionEntryToContextMessages` returns nothing for plain `custom` entries), and Blackhole's own serializers only read `message`, `custom_message`, and `branch_summary` entries. It does not change `firstKeptEntryId`, the summary, or the auto-compaction threshold.
+The copy is **cosmetic**: Pi renders the entry but never sends it to the model (`sessionEntryToContextMessages` returns nothing for plain `custom` entries), and Blackhole's own serializers only read `message` and `branch_summary` entries. It does not change `firstKeptEntryId`, the summary, or the auto-compaction threshold.
 
-When the newest answer is already retained by the cut (the common `minimal` case, where the last user turn and everything after it stay visible), the newest answer the cut actually dropped is copied instead — retained entries are never duplicated. When everything the cut hid is retained, nothing is copied. Compact-all with no retained tail copies the final answer.
+When the latest eligible answer is already retained by the cut (the common `minimal` case), nothing is copied; older answers are not reinserted after the retained answer. Compact-all with no retained tail copies the latest eligible answer.
 
 Things that stay out of the copy: tool output, thinking blocks, images, and exact card layout. The copy is truncated at 16 KiB with a `[Copy truncated]` marker; each eligible compaction adds one entry to the session file (a bounded disk and redraw cost, not a token cost).
 
 ```jsonc
-// Default: keep the newest dropped answer visible
+// Default: copy the latest answer only when the cut dropped it
 { "showPreCompactionMessage": true }
 
 // Plain compaction card only
@@ -219,13 +221,13 @@ Full mechanism, history, and debugging guide: [mid-run-compaction.md](mid-run-co
 | `"pause"` | Use Pi's native interrupting `ctx.compact()` at the threshold, then stop. The user continues manually. |
 | `"off"` | No mid-run evaluation; only check the threshold when the agent finishes a run (default). Non-persisted sessions (see below) always use the inline path instead. |
 
-`"resume"` reuses Pi's native summary, `session_before_compact`, session-entry, and context-rebuild pipeline. Blackhole's runtime adapter suppresses only the compaction method's initial internal quiesce (`abort`, plus disconnect on older Pi), then refreshes the low-level loop from the compacted `agent.state.messages` before another provider request. Completed tools stay paired, the active run signal is not aborted, background agents do not receive a false interrupt, and nested runners keep awaiting their original prompt promise.
+`"resume"` reuses Pi's native summary, `session_before_compact`, session-entry, and context-rebuild pipeline. Blackhole's runtime adapter suppresses only the compaction method's initial internal `abort()`, then refreshes the low-level loop from the compacted `agent.state.messages` before another provider request. Completed tools stay paired, the active run signal is not aborted, background agents do not receive a false interrupt, and nested runners keep awaiting their original prompt promise.
 
-**Compatibility is fail-closed.** The adapter recognizes the known Pi 0.81 legacy and Pi 0.84 connected-listener compact shapes. If Pi internals drift, `"resume"` refuses the mid-run attempt, leaves the current run alive, reports the incompatibility, and suspends retries at that pressure level. It never falls back to the old abort + `blackhole-resume` path.
+**Compatibility is fail-closed.** The adapter recognizes the current Pi compact contract, including a thin `compact()` wrapper installed by another extension (such as pi-subagents) as long as it delegates to the captured method. If Pi internals drift, `"resume"` refuses the mid-run attempt, leaves the current run alive, reports the incompatibility, and suspends retries at that pressure level. It never falls back to the old abort + `blackhole-resume` path.
 
 `"pause"` is intentionally different: it calls public `ctx.compact()`, which aborts the active run by design. That abort may propagate to extensions which treat the run signal as user cancellation, so use `"resume"` for transparent/subagent workflows.
 
-**Non-persisted sessions (subagents, SDK/flow runners).** In-memory sessions (`SessionManager.inMemory()`) are typically disposed by their parent right after `agent_end`, so the deferred `agent_end` compaction reliably loses that race and bails on a stale extension ctx ([#92](https://github.com/k0valik/pi-blackhole/issues/92)); and `"pause"`'s run-interrupting `ctx.compact()` has no user to hand control back to. Non-persisted sessions therefore resolve **all three** `midRunCompaction` values to the transparent inline path at `turn_end` — same-run continuation, no abort, runner lifecycle untouched. Persisted sessions (TUI, file-backed) keep the configured semantics exactly. Fail-closed: when the inline adapter is unsupported for the host, non-persisted sessions skip mid-run compaction entirely — surfaced once per process via the `agent_start` warning; per-turn skips are debug-logged only (they are not counted, since the skip fires every turn while over threshold and would inflate a counter denominated in scheduled compactions). Separate visibility: every *scheduled* auto-compaction skipped because the ctx went stale is counted (`Skipped compactions (disposed ctx): N` in `/blackhole-memory` status, process-wide so a parent surfaces nested-session skips) and warned once per session (UI notification, or stderr for headless runs). Adapter-unavailable warnings are UI-only by design — headless sessions get no `console.warn` (it would leak into the subagent transcript) and the parent cannot be reached without knowing the subagent host, so headless operators watch `debug.ndjson` instead. The `agent_end` deferral remains as a backstop for persisted sessions and for pressure that only crosses the threshold on a run's final turn; non-persisted sessions with an unsupported adapter skip the settled path too (fail-closed).
+**Non-persisted sessions (subagents, SDK/flow runners).** In-memory sessions (`SessionManager.inMemory()`) are typically disposed by their parent right after `agent_end`, so the deferred `agent_end` compaction reliably loses that race and bails on a stale extension ctx ([#92](https://github.com/k0valik/pi-blackhole/issues/92)); and `"pause"`'s run-interrupting `ctx.compact()` has no user to hand control back to. Non-persisted sessions therefore resolve **all three** `midRunCompaction` values to the transparent inline path at `turn_end` — same-run continuation, no abort, runner lifecycle untouched. Persisted sessions (TUI, file-backed) keep the configured semantics exactly. Fail-closed: when the inline adapter is unsupported for the host, non-persisted sessions skip mid-run compaction entirely — surfaced once per process via the `agent_start` warning; per-turn skips are debug-logged only (they are not counted, since the skip fires every turn while over threshold and would inflate a counter denominated in scheduled compactions). Separate visibility: every *scheduled* auto-compaction skipped because the ctx went stale is counted (`Skipped compactions (disposed ctx): N` in `/blackhole-memory` status, process-wide so a parent surfaces nested-session skips) and warned once per session (UI notification, or `diag.log` for headless runs). Adapter-unavailable warnings are UI-only by design — headless sessions get no `console.warn` (it would leak into the subagent transcript) and the parent cannot be reached without knowing the subagent host, so headless operators watch `debug.ndjson` instead. The `agent_end` deferral remains as a backstop for persisted sessions and for pressure that only crosses the threshold on a run's final turn; non-persisted sessions with an unsupported adapter skip the settled path too (fail-closed).
 
 **Re-trigger safety:** after a successful compaction, accumulated tokens are counted from the fresh compaction entry. Failed or cancelled attempts are suspended until pressure drops below the threshold.
 
@@ -268,14 +270,15 @@ This only changes the retained context sent to the provider. Session JSONL, comp
 
 Set to `0` to disable the budget entirely (opt-out). Default 48000 characters (~12k tokens).
 
-Bounding cap on any single `recall` tool / `/blackhole-recall` response. A huge stored message (long tool-result line, big expanded entry, giant observation body) must never flood the agent's context. Per-entry and per-line allocations are derived internally from this one knob:
+Bounding cap on any single `recall` tool / `/blackhole-recall` response. A huge stored message (long tool-result line, large ref body, giant observation body) must never flood the agent's context. Per-entry and per-line allocations are derived internally from this one knob:
 
 - Search snippet lines capped (~1000 chars) with the match kept visible.
-- Expanded entries share the budget, each with a continuation marker to `#N:text:full` / `#N:path:full`.
-- Related observation/reflection bodies capped (~1200 chars); full content reachable via the 12-hex memory id.
-- Total budget enforced entry-aware (trailing entries dropped before the header, footer names the omitted count + continuation).
+- Refs-only entry bodies are capped inline (10k for one entry, 25k shared across a multi-entry page); a truncated body carries a continuation marker to `#N:text:full` / `#N:path:full`. Multiple drill-down refs share the page's total budget; memory text is budgeted before its separate source-evidence block.
+- Related observation/reflection bodies capped (~1200 chars); full content stays reachable via the sticky `mN` alias or native 12-hex id.
+- Search pages hold 5 hits; refs-only pages hold 10 items. `page` must be a positive integer; non-positive or fractional values are rejected. A refs+query call uses a compact scope header, so the search gets the full budget. Drill-down bodies are capped after reserving the search header/page budget.
+- Total budget enforced entry-aware (trailing entries dropped before the header, footer names the omitted count + continuation; search/recent/ref continuation names the exact omitted refs instead of advancing `page`).
 
-Session JSONL and the complete stored content are never modified — only what a single recall response renders is bounded, and the full payload stays reachable via paged drill-downs (`#N:text:offset:limit` / `#N:path:offset:limit`).
+Session JSONL and the complete stored content are never modified — only what a single recall response renders is bounded. Multi-line payloads stay reachable via `#N:text:full` / `#N:path:full` or paged drill-downs (`#N:text:offset:limit` / `#N:path:offset:limit`). Because clipping is line-based, a single line longer than the effective response budget cannot be recovered in full by any view while the cap is below that line length; raise `recallResponseMaxChars` above the line length (or set it to `0`) and retry.
 
 | Type | Default | Range |
 |------|---------|-------|
@@ -425,6 +428,8 @@ Precedence: `memory: false` still disables OM everywhere. Under `"off"`, a detec
 
 Defaults to `false`: when all OM model candidates are exhausted, the stage is **skipped** instead of falling back to the main coding (session) model. Set to `true` to opt in to the session model as a last resort — useful when you would rather a worker run on the main model than not run at all, but note that worker runs on the session model add cost and bust its prompt cache.
 
+`sessionFallback` governs OM worker stages only. It does **not** change which model summarizes when blackhole yields compaction to Pi (`compactionEngine: "pi-default"` or `compaction: "manual"`/`"off"`): that summary always runs on the active session model. See [`compactionEngine`](#compactionengine) for the full boundary.
+
 | Type | Default |
 |------|---------|
 | boolean | `false` |
@@ -482,7 +487,7 @@ Stored observation-token pressure threshold for full-fold maintenance, plus a ha
 
 ### `reflectionsPoolMaxTokens`
 
-Hard cap on estimated rendered reflection lines in compaction output. Selects newest whole records that fit, then restores source order. IDs and newline separators count. Non-negative finite integer; `0` disables the cap. Invalid file values use the default. This does not limit worker prompts or raw/view lookups, and omitted source records remain available through `recall`.
+Hard cap on estimated rendered reflection lines in compaction output. Selection is tiered before recency: reflections carrying a critical/high `relevance` marker, else a live critical/high supporting observation, form a priority tier that claims at most half the pool first (critical before high, newest-first within a tier); ordinary reflections fill the rest newest-first, and any leftover budget spills back to priority so the pool is never wasted. Whole records only, output restored to source order. Live support means present in the same projection — superseded, dropped or out-of-boundary support never promotes a reflection. Priority reflections that still cannot fit the whole pool are reported in a `before_compact.reflection_priority_overflow` debug event and a one-line notice in the compaction output instead of being silently evicted. IDs and newline separators count. Non-negative finite integer; `0` disables the cap. Invalid file values use the default. This does not limit worker prompts or raw/view lookups (observer and reflector preambles keep plain newest-first selection), and omitted source records remain available through `recall`.
 
 | Type | Default |
 |------|---------|
@@ -508,7 +513,7 @@ Rolling window cap for reflector prompt tokens. The reflector only sees **new** 
 
 ### `dropperInputMaxTokens`
 
-Rolling window cap for dropper prompt tokens.
+Budget basis for the dropper's supplementary context. The existing observation summary targets 20% of this value. Reflection evidence is capped at 20% of both this value and the model's estimated input budget, and scoped to the candidates in the request. This setting does not truncate the candidate pool; the dropper batches candidates when the estimated request does not fit the model's window.
 
 | Type | Default |
 |------|---------|
@@ -570,6 +575,8 @@ Provider-neutral prompt-cache retention preference forwarded to the observer, re
 
 Accepted via plain config, `/blackhole settings`, or `PI_BLACKHOLE_CACHE_RETENTION`; values are case-insensitive on every path, so `"LONG"` resolves to `long`. The settings modal shows an explicit `unset` option so an untouched field never pins a value, and switching back to `unset` removes a stored value from the file; invalid file or env values are dropped at load and the previous value stays. The setting only affects memory workers, never foreground Pi chat requests.
 
+Worker requests also carry a derived cache/routing key as the stream `sessionId`: `om:<stage>:<sessionId>`, scoped per stage because the three workers build structurally different prompt prefixes. Session ids long enough to exceed OpenAI's 64-character `prompt_cache_key` limit are hashed instead of tail-truncated, and a session without an id sends no key. `none` suppresses the key along with provider-side caching. Provider-required attribution headers (e.g. OpenCode `x-opencode-session`) still use the raw session id.
+
 | Type | Default | Values |
 |------|---------|--------|
 | string | unset | `none` \| `short` \| `long` |
@@ -592,7 +599,7 @@ Accepted via plain config or `PI_BLACKHOLE_PROVIDER_IDLE_TIMEOUT_MS`. Negative v
 
 ### `workerAttemptTimeoutMs`
 
-Hard elapsed deadline for one worker/model attempt. It covers the complete observer, reflector, or dropper agent loop for the selected model: response headers, streamed bodies and heartbeats, tool turns, and final confirmation. When the deadline expires, Blackhole aborts that attempt. If the model is a configured candidate, Blackhole records its cooldown and immediately resolves the next fallback, which gets a fresh deadline. The final session-model fallback behaves differently: it is attempted once per stage, and a timeout there records no cooldown and ends the stage's model search instead of retrying the same session model up to ten times.
+Hard elapsed deadline for one worker/model attempt. It covers the complete observer, reflector, or dropper agent loop for the selected model: response headers, streamed bodies and heartbeats, tool turns, and final confirmation. When the deadline expires, Blackhole aborts that attempt. A timeout is a transient failure, so a configured candidate gets the short `cooldownMinutesTransient` window and the next fallback is resolved immediately with a fresh deadline. The final session-model fallback behaves differently: it is attempted once per stage, and a timeout there records no cooldown and ends the stage's model search instead of retrying the same session model up to ten times.
 
 - **unset** or **`0`** — disabled.
 - **`> 0`** — abort one model attempt after this many milliseconds.
@@ -633,10 +640,11 @@ Each model config supports the following fields:
 | `provider` | string | Provider name (required with `id`; omit both for a thinking-only modifier). |
 | `id` | string | Model ID (required with `provider`; omit both for a thinking-only modifier). |
 | `thinking` | enum | Thinking level: `"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. Defaults to `"low"` when unset. May be set alone, without `provider`/`id`, as a pure thinking-level modifier for the session-fallback model. |
-| `cooldownHours` | number | Cooldown duration in hours after a cooldown-worthy error — transient (429/5xx/timeout) or deterministic 4xx (missing provider-required headers, bad credentials, unknown model). Defaults to `1` when omitted. Set to `0` to disable persistent cooldown. When a stage falls back to the session model, its setting also controls that model's cooldown, including on thinking-only entries. |
+| `cooldownHours` | number | Cooldown duration in hours after a rate-limit/quota/billing, configuration/auth, or unclassified error. Defaults to `1` when omitted. Set to `0` to disable every persisted cooldown. When a stage falls back to the session model, its setting also controls that model's cooldown, including on thinking-only entries. |
+| `cooldownMinutesTransient` | number | Cooldown duration in minutes after a transient network/overload/5xx failure (WebSocket, `ECONNRESET`, timeout, `overloaded_error`, 502/503/504, and similar) on a configured candidate model. Defaults to `5` when omitted. Set to `0` to keep transient failures in-cycle only. Ignored when `cooldownHours` is `0`, and not applied to the session fallback. |
 | `contextWindow` | number | Override for the model's context window. Inherits from Pi's model registry when unset. Requires `provider`+`id`; inert on thinking-only modifiers. |
 
-A thinking-only entry (`{ "thinking": "low" }`, no `provider`/`id`) is never tried as a model candidate — it supplies the stage thinking level and any `cooldownHours` setting while the worker tracks the session model via `sessionFallback` (default `false`). With `sessionFallback: true` the session model is the last candidate. Thinking-only entries in `*FallbackModels` arrays are likewise skipped as candidates. An entry with exactly one of `provider`/`id` is rejected entirely (so a forgotten `id` cannot silently become a modifier).
+A thinking-only entry (`{ "thinking": "low" }`, no `provider`/`id`) is never tried as a model candidate — it supplies the stage thinking level and any `cooldownHours` setting while the worker tracks the session model via `sessionFallback` (default `false`). `cooldownMinutesTransient` applies only to entries with `provider`+`id`; a transient failure on the session fallback stays in-cycle and writes no cooldown. With `sessionFallback: true` the session model is the last candidate. Thinking-only entries in `*FallbackModels` arrays are likewise skipped as candidates. An entry with exactly one of `provider`/`id` is rejected entirely (so a forgotten `id` cannot silently become a modifier).
 
 **Example:**
 
@@ -647,6 +655,7 @@ A thinking-only entry (`{ "thinking": "low" }`, no `provider`/`id`) is never tri
     "id": "claude-sonnet-4-20250514",
     "thinking": "low",
     "cooldownHours": 2,
+    "cooldownMinutesTransient": 5,
     "contextWindow": 200000
   },
   "observerFallbackModels": [
@@ -693,6 +702,8 @@ Warnings and errors are unaffected: model fallback/unavailability, context-windo
 |-----|------|---------|-------------|
 | `debug` | boolean | false | Writes detailed debug snapshots to `/tmp/pi-blackhole-debug.json` |
 | `debugLog` | boolean | false | Writes structured JSONL debug logs to the agent directory |
+
+With `debugLog` enabled, each worker stage also traces `model.resolved` (`stage`, exact `<provider>/<id>`, resolution source, thinking level), `observer.start` / `reflector.start` / `dropper.start` (including model and thinking), `worker.usage` (aggregate calls, failed calls, duration, input/output/cache tokens and models tried for the stage cycle, emitted even when the run writes no ledger entry), and `observer.records` / `reflector.records` / `dropper.records` (entry diagnostics). The always-on durable record is the optional `model`/`thinking`/`usage` metadata on the memory entries themselves; the debug log is the opt-in operational detail.
 
 ## Deprecated Keys
 
@@ -917,7 +928,7 @@ See [`docs/APPEND_COMPACTION.md`](docs/APPEND_COMPACTION.md) for the fallback, b
 
 `tailBehavior: "unobserved"` retains original messages after trustworthy completed OM observation coverage, backing up to a complete user turn to avoid splitting tool interactions. Missing, invalid or disconnected coverage retains extra original history. Compaction and VCC never advance OM coverage. Pending observer input remains the original branch, including across restart and repeated compactions; no blocking observer flush is added.
 
-The default remains `"minimal"`; `"pi-default"` is unchanged. This mode does not truncate retained tool outputs. If the raw tail plus summary cannot fit the model context minus Pi's `reserveTokens`, capacity is unknown, or no useful summary exists, Blackhole explicitly defers compaction rather than dropping the tail or invoking native summarization. Token estimates are not a provider acceptance guarantee.
+The default remains `"minimal"`; `"pi-default"` is unchanged. This mode does not truncate retained tool outputs. If the raw tail plus summary cannot fit the model context minus Pi's `reserveTokens`, capacity is unknown, or no useful summary exists, Blackhole defers compaction rather than dropping the tail or invoking native summarization. Overflow recovery is the exception: after its tool-safe intra-turn cut, an empty unobserved selection retries in-house with the minimal tail cut (Pi's split-turn boundary, or compact-all when Pi offers none), and only if that cannot progress yields to Pi's native summarizer so the same oversized request is not retried unchanged. Token estimates are not a provider acceptance guarantee.
 ### Reusable VCC pressure fallback (opt-in)
 
 `contextPressureFallback: "vcc"` enables a pressure fallback independently of `tailBehavior`; the default is `"off"`, so existing modes retain their behavior. A preferred context that fits is left alone. Otherwise VCC bridges older retained messages and keeps a recent raw suffix bounded by Pi's `keepRecentTokens`, using the model window minus `reserveTokens` and the current system prompt. Whole user-turn boundaries conservatively keep tool interactions together. If the newest turn cannot fit, capacity is unknown, or no useful summary is available, compaction explicitly defers. No native fallback silently drops the protected backlog.

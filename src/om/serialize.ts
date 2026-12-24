@@ -2,11 +2,27 @@
  * Serialize branch entries and render source-addressed chunks.
  *
  * Upstream: https://github.com/elpapi42/pi-observational-memory (src/serialize.ts)
- * Unmodified.
+ * Amended: observer-side serialization (serializeBranchEntries /
+ * serializeSourceAddressedBranchEntries / isDeliveredSourceEntry) no longer
+ * renders `custom_message` entries — extension injections aimed at the main
+ * session model must not enter observer chunks or coverage (see
+ * SOURCE_ENTRY_TYPES in om/ledger/progress.ts). Recall rendering
+ * (renderRecallSourceEntry) still surfaces them.
+ *
+ * Amended: observer-side serialization also omits `role:"system"` message
+ * entries — Pi's persisted system prompt snapshots and patches are provider
+ * context, not conversation (#222).
  */
 import type { Message, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import { projectUserDecision } from "../extract/user-decisions.js";
+import {
+  contentTextWithImages,
+  formatImageReference,
+  isReadToolName,
+  pathFromToolCallArguments,
+} from "../core/image-reference.js";
 import type { NormalizedBlock } from "../types.js";
+import { isSystemMessageEntry } from "./ledger/progress.js";
 
 function pad(n: number): string {
   return n.toString().padStart(2, "0");
@@ -31,9 +47,60 @@ function formatRecallTimestamp(...values: Array<number | string | undefined>): s
   return "Unknown time";
 }
 
+export interface SerializeConversationOptions {
+  /** Tool-call id -> path for attributing image tool results across chunks. */
+  toolCallPaths?: ReadonlyMap<string, string> | Readonly<Record<string, string>>;
+}
+
+interface SerializeState {
+  toolCallPaths: Map<string, string>;
+}
+
+function newSerializeState(options: SerializeConversationOptions = {}): SerializeState {
+  const toolCallPaths = new Map<string, string>();
+  const supplied = options.toolCallPaths;
+  if (supplied instanceof Map) {
+    for (const [id, path] of supplied) toolCallPaths.set(id, path);
+  } else if (supplied && typeof supplied === "object") {
+    for (const [id, path] of Object.entries(supplied)) {
+      if (typeof path === "string") toolCallPaths.set(id, path);
+    }
+  }
+  return { toolCallPaths };
+}
+
+function registerToolCallPaths(content: unknown, state: SerializeState): void {
+  if (!Array.isArray(content)) return;
+  for (const value of content) {
+    if (typeof value !== "object" || value === null) continue;
+    const block = value as Record<string, unknown>;
+    if (block.type !== "toolCall" || !isReadToolName(block.name)) continue;
+    const id = typeof block.id === "string" && block.id.length > 0 ? block.id : undefined;
+    if (!id || state.toolCallPaths.has(id)) continue;
+    const path = pathFromToolCallArguments(block.arguments);
+    if (path) state.toolCallPaths.set(id, path);
+  }
+}
+
+/** Collect read tool-call id -> path mappings from branch entries for cross-chunk attribution. */
+export function collectToolCallPaths(entries: readonly RenderableEntry[]): Map<string, string> {
+  const state = newSerializeState();
+  for (const entry of entries) {
+    if (entry?.type !== "message" || !entry.message || typeof entry.message !== "object") {
+      continue;
+    }
+    registerToolCallPaths((entry.message as { content?: unknown }).content, state);
+  }
+  return state.toolCallPaths;
+}
+
 function textAndPlaceholders(
   content: unknown,
-  options: { omitRedactedThinking?: boolean; includeThinking?: boolean } = {},
+  options: {
+    omitRedactedThinking?: boolean;
+    includeThinking?: boolean;
+    imagePathHint?: string;
+  } = {},
 ): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "[non-text content omitted]";
@@ -61,6 +128,10 @@ function textAndPlaceholders(
       parts.push(`[${block.name}(${JSON.stringify(block.arguments ?? {})})]`);
       continue;
     }
+    if (block.type === "image") {
+      parts.push(formatImageReference(block, options.imagePathHint));
+      continue;
+    }
     parts.push("[non-text content omitted]");
   }
   return parts.join("\n");
@@ -76,42 +147,54 @@ function textOnly(content: unknown): string {
     .join("\n");
 }
 
-export function serializeConversation(messages: Message[]): string {
-  return messages
-    .map((msg): string | null => {
-      const time = formatTimestamp(msg.timestamp);
-      if (msg.role === "user") {
-        const text = textOnly(msg.content);
-        return `[User @ ${time}]: ${text}`;
-      }
-      if (msg.role === "assistant") {
-        const body = textAndPlaceholders(msg.content, {
-          includeThinking: true,
-          omitRedactedThinking: true,
-        })
-          .split("\n")
-          .filter(Boolean)
-          .join("\n");
-        if (!body) return null;
-        return `[Assistant @ ${time}]: ${body}`;
-      }
-      const text = textOnly(msg.content);
-      const toolResult = msg as ToolResultMessage & { details?: unknown };
-      const name = toolResult.toolName;
-      const projection: NormalizedBlock = {
-        kind: "tool_result",
-        name,
-        text,
-        isError: toolResult.isError,
-        ...(toolResult.details !== undefined ? { details: toolResult.details } : {}),
-      };
-      const decision = projectUserDecision(projection);
-      const additions = [
-        ...decision.lines.map((line) => `[Recognized decision projection: ${line}]`),
-        ...(decision.status ? [`[Decision capture: ${decision.status}]`] : []),
-      ];
-      return `[Tool result for ${name} @ ${time}]: ${[text, ...additions].filter(Boolean).join("\n")}`;
+function serializeMessage(msg: Message, state: SerializeState): string | null {
+  const time = formatTimestamp(msg.timestamp);
+  if (msg.role === "user") {
+    const text = contentTextWithImages(msg.content);
+    return `[User @ ${time}]: ${text}`;
+  }
+  if (msg.role === "assistant") {
+    registerToolCallPaths(msg.content, state);
+    const body = textAndPlaceholders(msg.content, {
+      includeThinking: true,
+      omitRedactedThinking: true,
     })
+      .split("\n")
+      .filter(Boolean)
+      .join("\n");
+    if (!body) return null;
+    return `[Assistant @ ${time}]: ${body}`;
+  }
+  const rawText = textOnly(msg.content);
+  const toolResult = msg as ToolResultMessage & { details?: unknown };
+  const name = toolResult.toolName;
+  const imagePathHint =
+    isReadToolName(name) && typeof toolResult.toolCallId === "string"
+      ? state.toolCallPaths.get(toolResult.toolCallId)
+      : undefined;
+  const text = contentTextWithImages(msg.content, imagePathHint);
+  const projection: NormalizedBlock = {
+    kind: "tool_result",
+    name,
+    text: rawText,
+    isError: toolResult.isError,
+    ...(toolResult.details !== undefined ? { details: toolResult.details } : {}),
+  };
+  const decision = projectUserDecision(projection);
+  const additions = [
+    ...decision.lines.map((line) => `[Recognized decision projection: ${line}]`),
+    ...(decision.status ? [`[Decision capture: ${decision.status}]`] : []),
+  ];
+  return `[Tool result for ${name} @ ${time}]: ${[text, ...additions].filter(Boolean).join("\n")}`;
+}
+
+export function serializeConversation(
+  messages: Message[],
+  options: SerializeConversationOptions = {},
+): string {
+  const state = newSerializeState(options);
+  return messages
+    .map((msg) => serializeMessage(msg, state))
     .filter((line): line is string => line !== null)
     .join("\n\n");
 }
@@ -139,46 +222,38 @@ export type RenderableEntry = {
   summary?: unknown;
 };
 
-function renderCustomMessage(entry: RenderableEntry, options: { recallFormat: boolean }): string {
-  const time = options.recallFormat
-    ? formatRecallTimestamp(entry.timestamp)
-    : formatTimestamp(entry.timestamp);
-  const text = options.recallFormat
-    ? textAndPlaceholders(entry.content)
-    : typeof entry.content === "string"
-      ? entry.content
-      : Array.isArray(entry.content)
-        ? (entry.content as Array<{ type?: string; text?: string }>)
-            .filter((b) => b?.type === "text" && typeof b.text === "string")
-            .map((b) => b.text as string)
-            .join("\n")
-        : "";
-  if (options.recallFormat) {
-    const origin = entry.customType ? `Custom message (${entry.customType})` : "Custom message";
-    return `[${origin} @ ${time}]: ${text}`;
-  }
-  const tag = entry.customType ? `Custom (${entry.customType})` : "Custom";
-  return `[${tag} @ ${time}]: ${text}`;
+function renderRecallCustomMessage(entry: RenderableEntry): string {
+  const time = formatRecallTimestamp(entry.timestamp);
+  const text = textAndPlaceholders(entry.content);
+  const origin = entry.customType ? `Custom message (${entry.customType})` : "Custom message";
+  return `[${origin} @ ${time}]: ${text}`;
 }
 
-export function serializeBranchEntries(entries: RenderableEntry[]): string {
+function serializeBranchEntriesInternal(entries: RenderableEntry[], state: SerializeState): string {
   const blocks: string[] = [];
   for (const entry of entries) {
     if (entry.type === "message" && entry.message) {
-      const part = serializeConversation([entry.message as Message]);
+      if (isSystemMessageEntry(entry)) continue;
+      const part = serializeMessage(entry.message as Message, state);
       if (part) blocks.push(part);
       continue;
     }
-    if (entry.type === "custom_message") {
-      blocks.push(renderCustomMessage(entry, { recallFormat: false }));
-      continue;
-    }
+    // custom_message is deliberately not rendered here: observer input excludes
+    // extension injections (see SOURCE_ENTRY_TYPES in om/ledger/progress.ts).
+    // Recall rendering still surfaces them via renderRecallSourceEntry below.
     if (entry.type === "branch_summary" && typeof entry.summary === "string") {
       const time = formatTimestamp(entry.timestamp);
       blocks.push(`[Branch summary @ ${time}]: ${entry.summary}`);
     }
   }
   return blocks.join("\n\n");
+}
+
+export function serializeBranchEntries(
+  entries: RenderableEntry[],
+  options: SerializeConversationOptions = {},
+): string {
+  return serializeBranchEntriesInternal(entries, newSerializeState(options));
 }
 
 export type SourceAddressedSerialization = {
@@ -191,9 +266,8 @@ export type SourceAddressedSerialization = {
 };
 
 function isSourceRenderableEntry(entry: RenderableEntry): boolean {
-  return (
-    entry.type === "message" || entry.type === "custom_message" || entry.type === "branch_summary"
-  );
+  if (entry.type !== "message" && entry.type !== "branch_summary") return false;
+  return !isSystemMessageEntry(entry);
 }
 
 function sourceEntryTimestamp(entry: RenderableEntry): string {
@@ -205,26 +279,31 @@ function sourceEntryTimestamp(entry: RenderableEntry): string {
 }
 
 /** Rendered observer input for a source entry, or undefined when it is not delivered. */
-function renderDeliveredSourceEntry(entry: RenderableEntry): string | undefined {
+function renderDeliveredSourceEntry(
+  entry: RenderableEntry,
+  state: SerializeState,
+): string | undefined {
   if (!entry.id || !isSourceRenderableEntry(entry)) return undefined;
-  const rendered = serializeBranchEntries([entry]);
+  const rendered = serializeBranchEntriesInternal([entry], state);
   return rendered.trim() ? rendered : undefined;
 }
 
 export function isDeliveredSourceEntry(
   entry: RenderableEntry,
 ): entry is RenderableEntry & { id: string } {
-  return renderDeliveredSourceEntry(entry) !== undefined;
+  return renderDeliveredSourceEntry(entry, newSerializeState()) !== undefined;
 }
 
 export function serializeSourceAddressedBranchEntries(
   entries: RenderableEntry[],
+  options: SerializeConversationOptions = {},
 ): SourceAddressedSerialization {
   const blocks: string[] = [];
   const sourceEntryIds: string[] = [];
   const sourceEntryTimestamps: Record<string, string> = {};
+  const state = newSerializeState(options);
   for (const entry of entries) {
-    const rendered = renderDeliveredSourceEntry(entry);
+    const rendered = renderDeliveredSourceEntry(entry, state);
     if (rendered === undefined || !entry.id) continue;
     sourceEntryIds.push(entry.id);
     sourceEntryTimestamps[entry.id] = sourceEntryTimestamp(entry);
@@ -233,7 +312,7 @@ export function serializeSourceAddressedBranchEntries(
   return { text: blocks.join("\n\n"), sourceEntryIds, sourceEntryTimestamps };
 }
 
-function renderRecallMessage(entry: RenderableEntry): string | null {
+function renderRecallMessage(entry: RenderableEntry, state: SerializeState): string | null {
   if (!entry.message || typeof entry.message !== "object") return null;
   const msg = entry.message as Message;
   const time = formatRecallTimestamp(msg.timestamp, entry.timestamp);
@@ -241,6 +320,7 @@ function renderRecallMessage(entry: RenderableEntry): string | null {
     return `[User @ ${time}]: ${textAndPlaceholders(msg.content)}`;
   }
   if (msg.role === "assistant") {
+    registerToolCallPaths(msg.content, state);
     const body = textAndPlaceholders(msg.content, {
       includeThinking: true,
       omitRedactedThinking: true,
@@ -251,12 +331,21 @@ function renderRecallMessage(entry: RenderableEntry): string | null {
     if (!body) return null;
     return `[Assistant @ ${time}]: ${body}`;
   }
-  return `[Tool result: ${(msg as ToolResultMessage).toolName} @ ${time}]: ${textAndPlaceholders(msg.content)}`;
+  const toolResult = msg as ToolResultMessage & { details?: unknown };
+  const imagePathHint =
+    isReadToolName(toolResult.toolName) && typeof toolResult.toolCallId === "string"
+      ? state.toolCallPaths.get(toolResult.toolCallId)
+      : undefined;
+  const rendered = textAndPlaceholders(
+    msg.content,
+    imagePathHint !== undefined ? { imagePathHint } : undefined,
+  );
+  return `[Tool result: ${toolResult.toolName} @ ${time}]: ${rendered}`;
 }
 
-export function renderRecallSourceEntry(entry: RenderableEntry): string | null {
-  if (entry.type === "message") return renderRecallMessage(entry);
-  if (entry.type === "custom_message") return renderCustomMessage(entry, { recallFormat: true });
+function renderRecallEntry(entry: RenderableEntry, state: SerializeState): string | null {
+  if (entry.type === "message") return renderRecallMessage(entry, state);
+  if (entry.type === "custom_message") return renderRecallCustomMessage(entry);
   if (entry.type === "branch_summary" && typeof entry.summary === "string") {
     const time = formatRecallTimestamp(entry.timestamp);
     return `[Branch summary @ ${time}]: ${entry.summary}`;
@@ -264,9 +353,20 @@ export function renderRecallSourceEntry(entry: RenderableEntry): string | null {
   return null;
 }
 
-export function renderRecallSourceEntries(entries: RenderableEntry[]): string {
+export function renderRecallSourceEntry(
+  entry: RenderableEntry,
+  options: SerializeConversationOptions = {},
+): string | null {
+  return renderRecallEntry(entry, newSerializeState(options));
+}
+
+export function renderRecallSourceEntries(
+  entries: RenderableEntry[],
+  options: SerializeConversationOptions = {},
+): string {
+  const state = newSerializeState(options);
   return entries
-    .map(renderRecallSourceEntry)
+    .map((entry) => renderRecallEntry(entry, state))
     .filter((block): block is string => block !== null && block.trim().length > 0)
     .join("\n\n");
 }

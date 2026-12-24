@@ -7,6 +7,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { diagLog } from "../pi-base/diag-log.js";
 import {
   applyEnvOverrides,
   CACHE_RETENTION_VALUES,
@@ -70,9 +71,13 @@ export interface OmModelConfig {
   /** Model ID. Optional — see `provider`. */
   id?: string;
   thinking?: ModelThinkingLevel;
-  /** Cooldown duration in hours after a retryable error (429/5xx/timeout).
-   *  Defaults to 1 hour when omitted. */
+  /** Cooldown duration in hours after a rate-limit/config/unknown error.
+   *  Defaults to 1 hour when omitted. `0` disables every persisted cooldown. */
   cooldownHours?: number;
+  /** Cooldown duration in minutes after a transient network/overload/5xx
+   *  failure. Defaults to 5 minutes when omitted; `0` keeps transient
+   *  failures in-cycle only. Ignored when `cooldownHours` is `0`. */
+  cooldownMinutesTransient?: number;
   /** Context window override for this model. Inherits from Pi's model registry when unset. */
   contextWindow?: number;
 }
@@ -137,10 +142,11 @@ export interface UnifiedConfig {
   /** Opt-in policy-independent VCC bridge when the preferred context cannot fit. */
   contextPressureFallback: "off" | "vcc";
 
-  /** Show a display-only copy of the newest assistant output that the
-   *  compaction dropped from view (`blackhole-pre-compaction-output` custom
-   *  entry). Cosmetic: the copy never enters provider context or Blackhole
-   *  memory, and the compaction cut policy is unchanged. Capped at 16 KiB. */
+  /** Show a display-only copy of the latest eligible assistant output, only
+   *  when the compaction dropped it from view (`blackhole-pre-compaction-output`
+   *  custom entry). Cosmetic: the copy never enters provider context or
+   *  Blackhole memory, and the compaction cut policy is unchanged. Capped at
+   *  16 KiB. */
   showPreCompactionMessage: boolean;
 
   /** Maximum historical tool-output text tokens retained in provider context.
@@ -149,7 +155,7 @@ export interface UnifiedConfig {
   retainedToolOutputMaxTokens: number;
 
   /** Maximum characters of a single recall tool response.
-   *  Bounds search pages, expanded entries, and related observations so a huge
+   *  Bounds search pages, ref entry bodies, and related observations so a huge
    *  stored message cannot flood the context. Per-entry and per-line share a
    *  derived slice of this budget; 0 = unbounded (opt-out). */
   recallResponseMaxChars: number;
@@ -228,7 +234,7 @@ export interface UnifiedConfig {
   observationsPoolTargetTokens: number;
   /** Max prompt tokens for reflector model input (rolling window cap). */
   reflectorInputMaxTokens: number;
-  /** Max prompt tokens for dropper model input (rolling window cap). */
+  /** Dropper context budget basis: up to 20% each for summaries and reflection evidence. */
   dropperInputMaxTokens: number;
   /** Fraction of observationsPoolMaxTokens that triggers pressure-driven
    *  dropping without new data. A value of 1 disables pressure.
@@ -473,6 +479,8 @@ function parseModel(v: unknown): OmModelConfig | undefined {
     const model: OmModelConfig = { thinking: v.thinking as ModelThinkingLevel };
     const cooldown = nonNegativeInt(v.cooldownHours);
     if (cooldown !== undefined) model.cooldownHours = cooldown;
+    const transient = nonNegativeInt(v.cooldownMinutesTransient);
+    if (transient !== undefined) model.cooldownMinutesTransient = transient;
     const ctxWindow = positiveInt(v.contextWindow);
     if (ctxWindow !== undefined) model.contextWindow = ctxWindow;
     return model;
@@ -482,6 +490,8 @@ function parseModel(v: unknown): OmModelConfig | undefined {
   if (isThinkingLevel(v.thinking)) model.thinking = v.thinking;
   const cooldown = nonNegativeInt(v.cooldownHours);
   if (cooldown !== undefined) model.cooldownHours = cooldown;
+  const transient = nonNegativeInt(v.cooldownMinutesTransient);
+  if (transient !== undefined) model.cooldownMinutesTransient = transient;
   const ctxWindow = positiveInt(v.contextWindow);
   if (ctxWindow !== undefined) model.contextWindow = ctxWindow;
   return model;
@@ -516,16 +526,14 @@ function parsePresetDefinitions(v: unknown): Record<string, PresetAnchorDef[]> |
   for (const [name, body] of Object.entries(v)) {
     if (name.length === 0) continue;
     if (!Array.isArray(body)) {
-      console.warn(`blackhole: compactAfterPresets["${name}"] is not an array; dropping preset`);
+      diagLog(`blackhole: compactAfterPresets["${name}"] is not an array; dropping preset`);
       continue;
     }
     const anchors = body
       .map(parsePresetAnchor)
       .filter((a): a is PresetAnchorDef => a !== undefined);
     if (anchors.length === 0) {
-      console.warn(
-        `blackhole: compactAfterPresets["${name}"] has no valid anchors; dropping preset`,
-      );
+      diagLog(`blackhole: compactAfterPresets["${name}"] has no valid anchors; dropping preset`);
       continue;
     }
     anchors.sort((a, b) => a.window - b.window);
@@ -580,14 +588,12 @@ export function normalizeThresholdKnobs(rec: Record<string, unknown>): void {
     delete rec.providerIdleTimeoutMs;
   }
   const workerAttempt = rec.workerAttemptTimeoutMs;
-  if (
-    !(
-      typeof workerAttempt === "number" &&
-      Number.isInteger(workerAttempt) &&
-      workerAttempt >= 0 &&
-      workerAttempt <= MAX_TIMER_DELAY_MS
-    )
-  ) {
+  if (!(
+    typeof workerAttempt === "number" &&
+    Number.isInteger(workerAttempt) &&
+    workerAttempt >= 0 &&
+    workerAttempt <= MAX_TIMER_DELAY_MS
+  )) {
     delete rec.workerAttemptTimeoutMs;
   }
 }
@@ -654,6 +660,8 @@ function parseConfig(raw: Record<string, unknown>): Partial<UnifiedConfig> {
     c.reflectionSupersedes = raw.reflectionSupersedes;
   if (typeof raw.observeOnShutdown === "boolean") c.observeOnShutdown = raw.observeOnShutdown;
   if (typeof raw.fullFoldAlways === "boolean") c.fullFoldAlways = raw.fullFoldAlways;
+  if (typeof raw.showPreCompactionMessage === "boolean")
+    c.showPreCompactionMessage = raw.showPreCompactionMessage;
   if (typeof raw.debugLog === "boolean") c.debugLog = raw.debugLog;
   if (typeof raw.statusBar === "boolean") c.statusBar = raw.statusBar;
   if (typeof raw.showWorkerNotifications === "boolean")
@@ -789,7 +797,7 @@ function readJson(path: string): {
     return { data: JSON.parse(readFileSync(path, "utf-8")), error: null };
   } catch (e) {
     const msg = `blackhole: config file at ${path} has invalid JSON: ${(e as Error).message}. Using defaults.`;
-    console.warn(msg);
+    diagLog(msg);
     return { data: null, error: msg };
   }
 }
@@ -884,7 +892,7 @@ export function loadUnifiedConfig(cwd: string, onWarn?: WarnFn): UnifiedConfig {
     if (isCompaction(trimmed)) {
       merged.compaction = trimmed as "auto" | "manual" | "off";
     } else {
-      console.warn(`blackhole: invalid PI_BLACKHOLE_COMPACTION value "${envCompaction}"; ignoring`);
+      diagLog(`blackhole: invalid PI_BLACKHOLE_COMPACTION value "${envCompaction}"; ignoring`);
     }
   }
 
@@ -895,7 +903,7 @@ export function loadUnifiedConfig(cwd: string, onWarn?: WarnFn): UnifiedConfig {
     if (isCompactionEngine(trimmed)) {
       merged.compactionEngine = trimmed as "blackhole" | "pi-default";
     } else {
-      console.warn(
+      diagLog(
         `blackhole: invalid PI_BLACKHOLE_COMPACTION_ENGINE value "${envCompactionEngine}"; ignoring`,
       );
     }
@@ -908,7 +916,7 @@ export function loadUnifiedConfig(cwd: string, onWarn?: WarnFn): UnifiedConfig {
     if (isMidRunCompaction(trimmed)) {
       merged.midRunCompaction = trimmed as "resume" | "pause" | "off";
     } else {
-      console.warn(
+      diagLog(
         `blackhole: invalid PI_BLACKHOLE_MID_RUN_COMPACTION value "${envMidRunCompaction}"; ignoring`,
       );
     }
@@ -921,7 +929,7 @@ export function loadUnifiedConfig(cwd: string, onWarn?: WarnFn): UnifiedConfig {
     envSubagentMemory.trim() !== "" &&
     normalizeSubagentMemoryMode(envSubagentMemory) === undefined
   ) {
-    console.warn(
+    diagLog(
       `blackhole: invalid PI_BLACKHOLE_SUBAGENT_MEMORY value "${envSubagentMemory}"; ignoring`,
     );
   }
@@ -951,7 +959,7 @@ export function loadUnifiedConfig(cwd: string, onWarn?: WarnFn): UnifiedConfig {
       `observation pass runs in multiple batches. Raise observerChunkMaxTokens ` +
       `or lower observeAfterTokens if a single batch was intended.`;
     if (onWarn) onWarn(msg);
-    else console.warn(msg);
+    else diagLog(msg);
   }
 
   // Legacy-81000 note: file residue never reaches this point — parseConfig
@@ -973,7 +981,7 @@ export function saveUnifiedConfig(settings: Partial<UnifiedConfig>): boolean {
     const existingResult = readJson(path);
     const existing = existingResult.data ?? {};
     if (existingResult.error) {
-      console.warn("blackhole: overwriting corrupt config file at " + path);
+      diagLog("blackhole: overwriting corrupt config file at " + path);
     }
     const next = { ...existing, ...settings };
     writeFileSync(path, `${JSON.stringify(next, null, 2)}\n`);
@@ -1003,7 +1011,7 @@ export function saveUnifiedConfigScoped(
     const existingResult = readJson(path);
     const existing = existingResult.data ?? {};
     if (existingResult.error) {
-      console.warn("blackhole: overwriting corrupt config file at " + path);
+      diagLog("blackhole: overwriting corrupt config file at " + path);
     }
     const next = { ...existing, ...settings };
     writeFileSync(path, `${JSON.stringify(next, null, 2)}\n`);
@@ -1033,7 +1041,7 @@ export function scaffoldConfig(): void {
       if (typeof e !== "object" || e === null || !("code" in e) || e.code !== "EEXIST") throw e;
     }
   } catch (e) {
-    console.error("blackhole: config scaffold failed", e);
+    diagLog(`blackhole: config scaffold failed: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
 

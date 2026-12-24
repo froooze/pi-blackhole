@@ -51,6 +51,10 @@ src/
     summarize.ts              # compile() entry point — pipeline orchestrator
     format.ts                 # Format SectionData → readable summary
     format-recall.ts          # Recall output formatting
+    source-anchors.ts         # Exact lineage-visible #N source anchors
+    recall-refs.ts            # Leading-ref grammar + command modifiers
+    context-window.ts         # Compaction-aware live-context detection for recall guard
+    recall-service.ts         # Shared recall resolver/search/pagination/budget
     brief.ts                  # Compressed transcript builder with token counting
     content.ts                # Text utilities (clip, snippet, path detection)
     drill-down.ts             # #N:path file content extraction
@@ -58,7 +62,6 @@ src/
     render-entries.ts         # Message → RenderedEntry
     sanitize.ts               # ANSI/control char stripping
     lineage.ts                # Active lineage entry ID extraction
-    recall-scope.ts           # scope:lineage|all, mode:hybrid|file|touched parsing
     skill-collapse.ts         # <skill> tag → [skill: X]
     tool-args.ts              # Tool argument extraction
     unified-config.ts         # Unified config loading/merging/migration
@@ -80,6 +83,8 @@ src/
     cooldown.ts               # Model cooldown persistence
     provider-stream.ts        # Provider stream bridge for jiti agents
     retryable-error.ts        # Retryable error detection
+    worker-usage.ts           # Provider usage capture + entry diagnostics (#200)
+    worker-cache-key.ts       # Stage-scoped prompt-cache key for worker streams
     reverse-recall.ts         # OM id → session entry reverse lookup
     serialize.ts              # Branch entry serialization
     tokens.ts                 # Token counting
@@ -96,14 +101,15 @@ src/
       fold.ts                 # Ledger folding (dedup + tombstones)
       projection.ts           # Projection slicing (visible/full/compaction)
       render-summary.ts       # Format observations/reflections for output
+      aliases.ts              # Sticky mN aliases derived from om.folded
       recall.ts               # Ledger recall/search
       progress.ts             # Token counting / coverage tracking
   commands/
     pi-vcc.ts                 # /blackhole command
     memory.ts                 # /blackhole-memory command
-    vcc-recall.ts             # /blackhole-recall command
+    vcc-recall.ts             # /blackhole-recall command (shared recall service)
   tools/
-    recall.ts                 # Unified recall tool
+    recall.ts                 # Thin recall tool wrapper over recall-service
 ```
 
 ## Data flow
@@ -116,7 +122,7 @@ The extension intercepts two lifecycle events and provides three user-facing com
       ├──> OM Workers (background, agent_start + turn_end)
       │    Observer → extracts timestamped observations
       │    Reflector → synthesizes durable reflections
-      │    Dropper → prunes low-value observations
+      │    Dropper → prunes low-value observations with bounded, batch-scoped reflection evidence
       │         │
       │         v
       │    [Session Ledger] (observations + reflections)

@@ -68,7 +68,8 @@ Extracts task goals and scope changes from user message blocks. Defined in [[src
 - **Template signals**: Stops at `For each`, `Do NOT implement`
 - **Scope change**: Emits `[Scope change]` marker when detected
 - **Leading test**: Only checks first 200 chars of user blocks (prevents pasted output false positives)
-- **Limit**: Max 8 goals
+- **Limit**: Max 10 goals, keeping the most recent lines; the latest scope change is never truncated, and a goal re-asked in the fresh window moves to the recent end
+- **Long first message**: if the first user block has no short goal line, a prose-like line over 200 chars contributes a clipped prefix (word-boundary cut + `…`) with its `(#N)` recall ref
 
 ### Files extraction
 
@@ -152,7 +153,7 @@ Formats `SectionData` into a human-readable summary with TUI-safe wrapping. Defi
 
 When compaction runs on an already-compacted session, `compile()` merges the new summary with the previous one:
 
-- Sections merged line-by-line, capped at 8-15 items per section
+- Sections merged line-by-line, capped at 8-15 items per section; the most recent lines win so new goals are never frozen out. Scope-change markers label the goals that follow them and do not consume a goal slot, so a retained goal never loses its marker
 - File merge: Dedup Modified/Created/Read paths
 - Brief merge: Concatenate transcripts
 - Strip `RECALL_NOTE` before merge to avoid duplication
@@ -185,6 +186,8 @@ The `buildOwnCut()` function determines which messages to compile:
 ### Ownership and native fallback
 
 When blackhole is active (`compactionEngine: "blackhole"`), the hook owns the summary for every Pi-initiated compaction — threshold auto-compact, overflow recovery, and manual `/compact` — and returns `{ compaction: { ... } }` to take ownership. In `manual`/`off` modes and for `compactionEngine: "pi-default"` it returns `undefined` so Pi handles the compaction natively (only `/blackhole` forces VCC).
+
+On every yield, Pi's own summarizer runs on the **active session model** — pi captures `this.model` before emitting `session_before_compact` (virtual models re-resolve at request time), so an OM worker model is never used and `sessionFallback` plus OM cooldown policy do not apply to that call. Each yield site emits a `before_compact.yields_to_pi_summarizer` trace with the reason and session-model identity, and blackhole warns once per cooldown window when the session model sits inside one of its own persisted windows.
 
 Defensive delegation: `compile()` returns `""` when everything before the cut is noise-filtered and no previous summary exists. If the VCC summary is empty **and** the OM projection produced no reflections/observations, the hook returns `undefined` (emitting a `before_compact.native_fallback` trace) so Pi's native summarizer writes the summary instead of blackhole replacing the context with a footer-only block. `ExtensionHandler` permits `void`, and Pi only acts on `result?.compaction`, so the bare return is a safe fall-through.
 
@@ -241,17 +244,17 @@ See [[config#Compaction settings#Tail behavior]] for configuration details.
 
 `tailBehavior` decides what stays in **model context**. It also decides what the terminal can still show, because Pi rebuilds the chat from the same retained entries and appends the compaction card. In `minimal` mode the last user turn and everything after it stay visible, so the answer you were reading usually survives; nothing else does.
 
-`showPreCompactionMessage` (default `true`) fills that gap with a display-only copy: after a successful Blackhole compaction, the `session_compact` handler finds the newest assistant text that the cut dropped and appends one plain `custom` entry of type `blackhole-pre-compaction-output`.
+`showPreCompactionMessage` (default `true`) fills that gap with a display-only copy: after a successful Blackhole compaction, the `session_compact` handler finds the latest eligible assistant text and, if it was dropped, appends one plain `custom` entry of type `blackhole-pre-compaction-output`.
 
 | Aspect | Behavior |
 |--------|----------|
 | Storage | Plain `custom` session entry (not `custom_message`) |
 | Model context | Never included — `sessionEntryToContextMessages` returns nothing for plain custom entries |
-| Blackhole memory | Never included — OM serializers read only `message`, `custom_message`, `branch_summary` |
+| Blackhole memory | Never included — OM serializers read only `message` and `branch_summary` (`custom_message` is excluded from observer input) |
 | Cut policy | Unchanged — `firstKeptEntryId`, summary, and threshold are untouched |
-| Size | 16 KiB UTF-8 cap (`[Copy truncated]` marker when hit), newest dropped assistant text only |
+| Size | 16 KiB UTF-8 cap (`[Copy truncated]` marker when hit), latest eligible assistant text, copied only when dropped |
 | Content | Text only — no tool output, thinking, or images |
-| Duplicates | Retained text is never copied — the newest text the cut actually dropped is used instead; skipped when the same compaction already has a copy |
+| Duplicates | Nothing is copied if the latest eligible answer is retained or the same compaction already has a copy; older answers are not shown after a retained newer answer |
 
 Cost per eligible compaction: one `getBranch()`/`buildContextEntries()` read, a bounded copy, and one small session-file append. No extra model call and no token cost. See [[config#Compaction settings#`showPreCompactionMessage`]] for the setting.
 
@@ -270,7 +273,7 @@ This prevents broken state after manual session editing.
 
 `tailBehavior: "unobserved"` retains original messages after trustworthy completed OM observation coverage, backing up to a complete user turn to avoid splitting tool interactions. Missing, invalid or disconnected coverage retains extra original history. Compaction and VCC never advance OM coverage. Pending observer input remains the original branch, including across restart and repeated compactions; no blocking observer flush is added.
 
-The default remains `"minimal"`; `"pi-default"` is unchanged. This mode does not truncate retained tool outputs. If the raw tail plus summary cannot fit the model context minus Pi's `reserveTokens`, capacity is unknown, or no useful summary exists, Blackhole explicitly defers compaction rather than dropping the tail or invoking native summarization. Token estimates are not a provider acceptance guarantee.
+The default remains `"minimal"`; `"pi-default"` is unchanged. This mode does not truncate retained tool outputs. If the raw tail plus summary cannot fit the model context minus Pi's `reserveTokens`, capacity is unknown, or no useful summary exists, Blackhole defers compaction rather than dropping the tail or invoking native summarization. Overflow recovery is the exception: after its tool-safe intra-turn cut, an empty unobserved selection retries in-house with the minimal tail cut (Pi's split-turn boundary, or compact-all when Pi offers none), and only if that cannot progress yields to Pi's native summarizer so the same oversized request is not retried unchanged. Token estimates are not a provider acceptance guarantee.
 ### Reusable VCC pressure fallback (opt-in)
 
 `contextPressureFallback: "vcc"` enables a pressure fallback independently of `tailBehavior`; the default is `"off"`, so existing modes retain their behavior. A preferred context that fits is left alone. Otherwise VCC bridges older retained messages and keeps a recent raw suffix bounded by Pi's `keepRecentTokens`, using the model window minus `reserveTokens` and the current system prompt. Whole user-turn boundaries conservatively keep tool interactions together. If the newest turn cannot fit, capacity is unknown, or no useful summary is available, compaction explicitly defers. No native fallback silently drops the protected backlog.

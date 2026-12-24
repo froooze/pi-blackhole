@@ -12,6 +12,7 @@ import { normalize } from "./normalize";
 import { filterNoise } from "./filter-noise";
 import { buildSections } from "./build-sections";
 import { formatFileList } from "../extract/files";
+import { MAX_GOALS } from "../extract/goals";
 import { MAX_DECISIONS } from "../extract/user-decisions";
 import { formatSummary, capBrief, RECALL_NOTE, wrapLongLines } from "./format";
 
@@ -47,6 +48,10 @@ const HEADER_NAMES = [
 ];
 
 const SEPARATOR = "\n\n---\n\n";
+
+/** True when the summary starts with a VCC header block. */
+const startsWithHeader = (text: string): boolean =>
+  HEADER_NAMES.some((header) => text.trimStart().startsWith(`[${header}]`));
 
 /**
  * Join wrapped continuation lines back into their bullet item.
@@ -125,6 +130,11 @@ export const extractSection = (text: string, header: string): string => {
 
 /** Extract the brief transcript part (everything after ---) */
 const briefOf = (text: string): string => {
+  // A headerless summary is transcript-only: formatSummary() only inserts the
+  // separator when there is a header block before the brief. Treating the
+  // absent separator as "no brief" dropped the whole transcript on the next
+  // merge (issue #216).
+  if (!startsWithHeader(text)) return text.trim();
   const idx = text.indexOf(SEPARATOR);
   if (idx < 0) return "";
   return text.slice(idx + SEPARATOR.length).trim();
@@ -134,34 +144,96 @@ const briefOf = (text: string): string => {
 const mergeHeaderSection = (header: string, prev: string, fresh: string): string => {
   // Outstanding Context is volatile -- always use fresh only
   if (header === "Outstanding Context") return fresh;
-  if (!prev) return fresh;
-  if (!fresh) return prev;
 
-  // Files And Changes: merge by category (Modified/Created/Read), dedup paths
+  // Files And Changes: merge by category (Modified/Created/Read), dedup paths.
+  // Called with FULL summaries, so the generic empty-fresh guard must not run:
+  // returning the whole `prev` summary here duplicates every other section and
+  // the brief (issue #215). mergeFileLines("", "") is "" and treats one-sided
+  // input as the merge result.
   if (header === "Files And Changes") {
     return mergeFileLines(extractSection(prev, header), extractSection(fresh, header));
   }
+  if (!prev) return fresh;
+  if (!fresh) return prev;
 
   // Session Goal, User Preferences: line-level dedup, cap
   const isClean = (l: string) =>
     l.startsWith("- ") && !l.includes("<skill") && !l.includes("</skill");
   const prevLines = prev.split("\n").filter(isClean);
   const freshLines = fresh.split("\n").filter(isClean);
-  const combined = [...new Set([...prevLines, ...freshLines])];
+  // Dedup by goal text, ignoring the volatile `(#N)` index suffix, and let a
+  // goal re-asked in the fresh window move to the recent end. Otherwise a
+  // repeated goal keeps its old position and the recency cap can drop it even
+  // though the user just asked for it again.
+  // The volatile `(#N)` source index is a goal concept only; other sections
+  // may legitimately contain labels like "Track (#1)" and "Track (#2)".
+  // Scope-change markers key on the full line: each one labels a different
+  // block, so collapsing them by suffix would relabel older goals.
+  const isMarker = (line: string) => /^-\s*\[Scope change\]/.test(line);
+  const keyOf = (line: string) => {
+    if (isMarker(line)) return line;
+    return header === "Session Goal" ? line.replace(/\s*\(#\d+\)$/, "") : line;
+  };
+  const freshKeys = new Set(freshLines.map(keyOf));
+  const seen = new Set<string>();
+  const combined: string[] = [];
+  // A marker is a label, not a duplicate goal: when the fresh window re-emits
+  // the same marker, keep the earlier occurrence in place (dedup below drops
+  // the fresh copy) so goals it already labels are not left behind it.
+  const retained = prevLines.filter((line) => isMarker(line) || !freshKeys.has(keyOf(line)));
+  for (const line of [...retained, ...freshLines]) {
+    const key = keyOf(line);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    combined.push(line);
+  }
   const CAP =
     header === "User Decisions"
       ? MAX_DECISIONS
-      : header === "Session Goal" || header === "Commits"
-        ? 8
-        : 15;
-  // Session Goal: keep first items so the original first message persists
-  // Other sections: keep last items (fresh overrides stale)
-  const capped =
-    combined.length > CAP
-      ? header === "Session Goal"
-        ? combined.slice(0, CAP)
-        : combined.slice(-CAP)
-      : combined;
+      : header === "Session Goal"
+        ? MAX_GOALS
+        : header === "Commits"
+          ? 8
+          : 15;
+  // All sections keep the most recent items: fresh overrides stale. Session
+  // Goal used to keep the *first* CAP items so the original first message
+  // persisted, but that froze the section permanently once it filled up — a
+  // long session kept re-injecting its original goals and never saw later
+  // pivots (e.g. a rename or a new phase) after a compaction.
+  let capped = combined;
+  // Scope-change markers label the goals that follow them; they are not goals
+  // and do not consume a goal slot. Keep CAP goals and pull in the marker that
+  // labels the retained window so a goal never loses its label.
+  const goalCount = combined.filter((line) => !isMarker(line)).length;
+  if (goalCount > CAP) {
+    let kept = 0;
+    let start = 0;
+    for (let i = combined.length - 1; i >= 0; i--) {
+      if (!isMarker(combined[i])) {
+        if (kept === CAP) {
+          start = i + 1;
+          break;
+        }
+        kept++;
+      }
+      start = i;
+    }
+    const window = combined.slice(start);
+    if (isMarker(combined[start])) {
+      capped = window;
+    } else {
+      // The window starts inside a marked block: prepend its label without
+      // dragging back the goals that were just dropped from the same block.
+      let marker: string | undefined;
+      for (let i = start - 1; i >= 0; i--) {
+        if (isMarker(combined[i])) {
+          marker = combined[i];
+          break;
+        }
+      }
+      capped = marker === undefined ? window : [marker, ...window];
+    }
+  }
   if (capped.length === 0) return "";
   return `[${header}]\n${capped.join("\n")}`;
 };
@@ -347,16 +419,23 @@ const mergeBriefTranscript = (prev: string, fresh: string): string => {
 };
 
 const mergePrevious = (prev: string, fresh: string): string => {
+  // Header-shaped lines inside a headerless transcript are content, not
+  // sections. Only scan sources that actually start with a VCC header block;
+  // otherwise a quoted "[Session Goal]" line in the transcript would be
+  // promoted into the merged header and duplicated.
+  const prevSource = startsWithHeader(prev) ? prev : "";
+  const freshSource = startsWithHeader(fresh) ? fresh : "";
+
   // Merge header sections
   const headers = HEADER_NAMES.map((header) => {
     // Files And Changes must NOT use sectionOf — it rejoins continuation lines
     // and destroys the multi-line list format needed for correct merge parsing.
     // Pass full summaries; mergeFileLines extracts the section itself.
     if (header === "Files And Changes") {
-      return mergeHeaderSection(header, prev, fresh);
+      return mergeHeaderSection(header, prevSource, freshSource);
     }
-    const freshSec = sectionOf(fresh, header);
-    const prevSec = sectionOf(prev, header);
+    const freshSec = sectionOf(freshSource, header);
+    const prevSec = sectionOf(prevSource, header);
     return mergeHeaderSection(header, prevSec, freshSec);
   }).filter(Boolean);
 
@@ -445,6 +524,12 @@ export const extractRecallNote = (text: string): string =>
 export const stripRecallNotes = (text: string): string => {
   const paragraphs = text.split(/\n\n+/);
   const kept = paragraphs.filter((p) => !p.includes(RECALL_NOTE_MARKER));
+  // compile() appends the recall note after a structural separator. Removing
+  // only the note paragraph leaves that separator behind, and every later
+  // merge treats it as brief content — so repeated compactions accumulate
+  // dangling "---" paragraphs (#215). Drop the separators that trailed the
+  // note (also heals summaries written by older versions).
+  while (kept.length > 0 && kept[kept.length - 1].trim() === "---") kept.pop();
   return kept.join("\n\n");
 };
 

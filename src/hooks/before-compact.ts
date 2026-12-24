@@ -7,7 +7,7 @@
  *   and renderSummary to append observations/reflections to the output.
  * - This is the single joining point between pi-vcc and OM.
  */
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { convertToLlm, estimateTokens } from "@earendil-works/pi-coding-agent";
 import { writeFileSync } from "fs";
 import {
@@ -25,24 +25,47 @@ import {
 import { getModelProvider, matchesSkippedProvider } from "../core/provider-skip.js";
 import type { PiVccCompactionDetails } from "../details";
 import {
+  assignAliasesForSelection,
+  buildAliasMap,
   buildCompactionProjection,
+  foldLedger,
+  makeReflectionRenderer,
+  observationToSummaryLine,
+  priorityOverflowNote,
   renderSummary,
   renderOptionsFromConfig,
+  type AliasMap,
+  type MemoryRenderContext,
 } from "../om/ledger/index.js";
+import type { Entry, Observation } from "../om/ledger/types.js";
 import type { Runtime } from "../om/runtime.js";
 import { debugLog } from "../om/debug-log.js";
+import { getCooldownEntry } from "../om/cooldown.js";
 import { effectiveContextWindow } from "../om/model-budget.js";
 import { DEFAULTS, configFileNeedsMigration } from "../core/unified-config.js";
 import { buildRetainedToolOutputProjection } from "../core/tool-output-budget.js";
 import { buildGlobalIndexById, loadGlobalIndexById } from "../core/global-indices.js";
 import { loadGitFileTags } from "../extract/git-status.js";
 import { collectFilesTouched } from "../extract/file-touch.js";
-
-import { isSourceEntry } from "../om/ledger/progress.js";
 import { isToolSafeCut } from "../core/tool-safe-cut.js";
 import { observedPrefixIndex } from "../core/observation-boundary.js";
 import { selectPressureTail } from "../core/context-pressure.js";
 import { estimateEntryTokens, estimateStringTokens } from "../om/tokens.js";
+
+/**
+ * Entries that belong to the provider-visible conversation tail. Distinct from
+ * the observer's `isSourceEntry` (om/ledger/progress.ts), which excludes
+ * `custom_message` from observer input: extension injections are aimed at the
+ * main session model, so the unobserved-tail anchor must keep marking them —
+ * otherwise a still-pending injection between the OM boundary and the cut
+ * would be evicted from context at the next compaction (see
+ * tests/unobserved-live-window.test.ts).
+ */
+function isProviderConversationEntry(entry: { type: string }): boolean {
+  return (
+    entry.type === "message" || entry.type === "custom_message" || entry.type === "branch_summary"
+  );
+}
 
 /** Count the actual host wrapper, not only the summary's text. */
 const summaryContextTokens = (summary: string): number =>
@@ -50,6 +73,43 @@ const summaryContextTokens = (summary: string): number =>
     (sum, message) => sum + estimateTokens(message),
     0,
   );
+
+/** Conservative width for an alias that has not been assigned yet. */
+const ALIAS_PLACEHOLDER = "m00000";
+
+interface MemoryRenderEnvironment {
+  aliasMap: AliasMap;
+  observationById: ReadonlyMap<string, Observation>;
+  indexByEntryId: ReadonlyMap<string, number>;
+  lineageEntryIds: ReadonlySet<string>;
+}
+
+function buildMemoryRenderEnvironment(
+  branchEntries: readonly Entry[],
+  globalIndexById: ReadonlyMap<string, number> | undefined,
+): MemoryRenderEnvironment {
+  const folded = foldLedger(branchEntries as Entry[]);
+  return {
+    aliasMap: buildAliasMap(branchEntries),
+    observationById: folded.observationsById,
+    indexByEntryId: globalIndexById ?? new Map(),
+    lineageEntryIds: new Set(branchEntries.map((entry) => entry.id)),
+  };
+}
+
+function renderContextFor(
+  environment: MemoryRenderEnvironment,
+  aliasById: ReadonlyMap<string, string>,
+  aliasPlaceholder?: string,
+): MemoryRenderContext {
+  return {
+    aliasById,
+    observationById: environment.observationById,
+    indexByEntryId: environment.indexByEntryId,
+    lineageEntryIds: environment.lineageEntryIds,
+    ...(aliasPlaceholder ? { aliasPlaceholder } : {}),
+  };
+}
 
 export const PI_VCC_COMPACT_INSTRUCTION = "__pi_vcc__";
 
@@ -157,6 +217,11 @@ export function buildOwnCut(
   piFirstKeptEntryId?: string,
   /** "pi-default" = use Pi's cut, "minimal" = keep only last user message (current). */
   tailBehavior?: "pi-default" | "minimal" | "unobserved",
+  options?: {
+    /** Overflow recovery may cut inside the active turn at a tool-safe
+     *  assistant boundary when no user-turn boundary advanced the window. */
+    allowIntraTurnCut?: boolean;
+  },
 ): OwnCutResult {
   // Find the last compaction entry and its firstKeptEntryId
   let lastCompactionIdx = -1;
@@ -181,6 +246,7 @@ export function buildOwnCut(
     if (messages.length === 0) return { ok: false, reason: "no_live_messages" };
     const boundary = observedPrefixIndex(branchEntries);
     let cut = messages.findIndex((entry) => branchEntries.indexOf(entry) > boundary);
+    const firstUnobservedCut = cut < 0 ? messages.length - 1 : cut;
     if (cut < 0) cut = messages.length - 1;
     // A whole user turn is the conservative validity boundary. In particular,
     // an observed tool call must not be separated from its pending result.
@@ -190,6 +256,16 @@ export function buildOwnCut(
         !isToolSafeCut(branchEntries, branchEntries.indexOf(messages[cut])))
     )
       cut--;
+    // No user-turn boundary inside the retained window (e.g. one long active
+    // turn). On overflow recovery, fall back to the first unobserved tool-safe
+    // cut so the observed prefix can be summarized instead of deferring every
+    // attempt (#215). Tool-safety alone is the hard constraint: never orphan a
+    // retained tool result, never split a call/result pair.
+    if (options?.allowIntraTurnCut && cut === 0 && firstUnobservedCut > 0) {
+      let alt = firstUnobservedCut;
+      while (alt > 0 && !isToolSafeCut(branchEntries, branchEntries.indexOf(messages[alt]))) alt--;
+      if (alt > 0 && messages[alt].message.role !== "toolResult") cut = alt;
+    }
     return {
       ok: true,
       messages: messages.slice(0, cut).map((entry) => entry.message),
@@ -200,7 +276,7 @@ export function buildOwnCut(
             index >= liveStart &&
             index > boundary &&
             index < branchEntries.indexOf(messages[cut]) &&
-            isSourceEntry(entry),
+            isProviderConversationEntry(entry),
         )?.id ?? messages[cut].id,
       compactAll: false,
     };
@@ -357,6 +433,57 @@ const REASON_MESSAGES: Record<OwnCutCancelReason, string> = {
     'blackhole: Too few live messages — Pi\'s default logic preserves visible context. Set tailBehavior to "minimal" in config to force compaction with fewer messages.',
 };
 
+/** Issue #207: `provider/id` of the active session model, or null when the
+ *  host exposes no model identity. Pi's native summarizer runs on this model
+ *  whenever our hook yields; virtual models re-resolve at request time, so
+ *  this is the configured model, not the routed result. */
+export function sessionModelIdentity(model: unknown): string | null {
+  const m = model as { provider?: unknown; id?: unknown } | undefined;
+  return typeof m?.provider === "string" && typeof m?.id === "string"
+    ? `${m.provider}/${m.id}`
+    : null;
+}
+
+/**
+ * Issue #207 — call at every yield site: each `return` that hands compaction
+ * back to Pi sends the summary to Pi's own summarizer, which runs on the
+ * ACTIVE SESSION MODEL (pi captures `this.model` before emitting
+ * session_before_compact). That is a separate ownership domain from the OM
+ * worker chain — `sessionFallback` and OM candidate cooldowns never apply to
+ * it. Trace the boundary so the debug log answers "which model is about to
+ * summarize", and warn once per cooldown window when the session model sits
+ * inside one of OUR persisted windows: the one case where the boundary is
+ * actionable (switch via /model, or set compactionEngine "blackhole").
+ */
+function noteYieldToPiSummarizer(omRuntime: Runtime, ctx: ExtensionContext, reason: string): void {
+  const identity = sessionModelIdentity(ctx.model);
+  const model = ctx.model as { provider?: unknown; id?: unknown } | undefined;
+  const entry =
+    identity && typeof model?.provider === "string" && typeof model?.id === "string"
+      ? getCooldownEntry({ provider: model.provider, id: model.id })
+      : undefined;
+  debugLog(
+    "before_compact.yields_to_pi_summarizer",
+    {
+      reason,
+      model: identity,
+      cooldownActive: entry !== undefined,
+      cooldownUntil: entry?.until,
+    },
+    omRuntime.config.debugLog === true,
+  );
+  if (!identity || !entry) return;
+  // One warning per cooldown window (appendFallbackNotified convention): a
+  // fresh window after this one expires can announce again.
+  const noticeKey = `yield-cooldown:${identity}:${entry.until}`;
+  if (omRuntime.yieldCooldownNoticeKey === noticeKey) return;
+  omRuntime.yieldCooldownNoticeKey = noticeKey;
+  ctx.ui?.notify?.(
+    `blackhole: compaction yielded to Pi — Pi's summarizer will use the session model ${identity}, which is in a cooldown window until ${entry.until}. Switch with /model, or set compactionEngine "blackhole" to keep summarization off the session model.`,
+    "warning",
+  );
+}
+
 export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) => {
   pi.on("session_before_compact", (event, ctx) => {
     const { preparation, branchEntries, customInstructions } = event;
@@ -380,6 +507,7 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) 
         provider: getModelProvider(ctx.model),
         skipForProviders: omRuntime.config.skipForProviders,
       });
+      noteYieldToPiSummarizer(omRuntime, ctx, "provider_skipped");
       return;
     }
 
@@ -391,6 +519,7 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) 
         omRuntime.config.compaction === "manual" || omRuntime.config.noAutoCompact === true,
       branchLength: branchEntries.length,
       hasPreviousSummary: !!preparation.previousSummary,
+      model: sessionModelIdentity(ctx.model),
     });
 
     // Always handle explicit /blackhole marker.
@@ -400,6 +529,7 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) 
     // compaction "off": blackhole skips auto-triggered, but /blackhole still uses blackhole pipeline
     if (omRuntime.config.compaction === "off" && !isPiVcc) {
       trace("before_compact.return_early", { reason: "compaction_off" });
+      noteYieldToPiSummarizer(omRuntime, ctx, "compaction_off");
       return;
     }
 
@@ -408,12 +538,14 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) 
       trace("before_compact.return_early", {
         reason: "compactionEngine_pi_default",
       });
+      noteYieldToPiSummarizer(omRuntime, ctx, "compactionEngine_pi_default");
       return;
     }
 
     // compaction "manual": /compact falls through to Pi, /blackhole still works
     if (omRuntime.config.compaction === "manual" && !isPiVcc) {
       trace("before_compact.return_early", { reason: "compaction_manual" });
+      noteYieldToPiSummarizer(omRuntime, ctx, "compaction_manual");
       return;
     }
 
@@ -426,6 +558,7 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) 
         trace("before_compact.return_early", {
           reason: "overrideDefaultCompaction=false and not /blackhole",
         });
+        noteYieldToPiSummarizer(omRuntime, ctx, "overrideDefaultCompaction=false");
         return;
       }
 
@@ -453,10 +586,12 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) 
       piFirstKeptEntryId: preparation.firstKeptEntryId,
     });
 
+    const allowIntraTurnCut = event.reason === "overflow";
     let ownCut = buildOwnCut(
       branchEntries as any[],
       preparation.firstKeptEntryId,
       effectiveTailBehavior,
+      { allowIntraTurnCut },
     );
     if (!ownCut.ok) {
       const lastComp = [...branchEntries].reverse().find((e: any) => e.type === "compaction");
@@ -535,6 +670,80 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) 
       return { cancel: true };
     }
 
+    // On overflow, an unobserved cut that selects nothing cannot advance
+    // firstKept; the same raw window would remain. Before yielding to Pi's
+    // summarizer, try the minimal tail cut in-house: it can honor Pi's
+    // split-turn boundary even when unobserved has no usable user-turn
+    // boundary (#219). Non-overflow compaction keeps the unobserved retention
+    // contract and defers instead.
+    if (
+      event.reason === "overflow" &&
+      effectiveTailBehavior === "unobserved" &&
+      !ownCut.compactAll &&
+      ownCut.selectedIds.length === 0
+    ) {
+      const minimalCut = buildOwnCut(
+        branchEntries as any[],
+        preparation.firstKeptEntryId,
+        "minimal",
+      );
+      if (minimalCut.ok && (minimalCut.compactAll || minimalCut.selectedIds.length > 0)) {
+        ownCut = minimalCut;
+        trace("before_compact.unobserved_minimal_fallback", {
+          firstKeptEntryId: minimalCut.firstKeptEntryId,
+          selected: minimalCut.selectedIds.length,
+          compactAll: minimalCut.compactAll,
+        });
+        ctx.ui?.notify?.(
+          "blackhole: unobserved tail cannot advance; using the minimal tail cut to recover from overflow.",
+          "warning",
+        );
+      } else {
+        trace("before_compact.unobserved_minimal_fallback", {
+          ok: false,
+          reason: minimalCut.ok ? "empty_selection" : minimalCut.reason,
+        });
+      }
+    }
+
+    let allEntries: any[] = [];
+    try {
+      const entries = ctx.sessionManager?.getEntries?.();
+      if (Array.isArray(entries)) allEntries = entries;
+    } catch {
+      // Omitted outputs remain generically recallable when an index is unproven.
+    }
+    let globalIndexById: Map<string, number> | undefined;
+    try {
+      if (allEntries.length > 0) globalIndexById = buildGlobalIndexById(allEntries);
+    } catch {
+      globalIndexById = undefined;
+    }
+    if (!globalIndexById) {
+      try {
+        const sf = (ctx as any)?.sessionManager?.getSessionFile?.();
+        if (typeof sf === "string" && sf) globalIndexById = loadGlobalIndexById(sf);
+      } catch {
+        globalIndexById = undefined;
+      }
+    }
+
+    const memoryRenderEnvironment = buildMemoryRenderEnvironment(
+      branchEntries as Entry[],
+      globalIndexById,
+    );
+    const budgetRenderContext = renderContextFor(
+      memoryRenderEnvironment,
+      memoryRenderEnvironment.aliasMap.byId,
+      ALIAS_PLACEHOLDER,
+    );
+    const renderBudgetObservation = (observation: Observation): string =>
+      observationToSummaryLine(observation, budgetRenderContext);
+    const renderBudgetReflection = makeReflectionRenderer(
+      renderOptionsFromConfig(omRuntime.config),
+      budgetRenderContext,
+    );
+
     const pressureEnabled = omRuntime.config.contextPressureFallback === "vcc";
     let pressureBridged = false;
     if (pressureEnabled) {
@@ -589,6 +798,8 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) 
             fullFoldAlways: omRuntime.config.fullFoldAlways,
             reflectionTimestamps: omRuntime.config.reflectionTimestamps,
             reflectionSupersedes: omRuntime.config.reflectionSupersedes,
+            renderObservation: renderBudgetObservation,
+            renderReflection: renderBudgetReflection,
           });
           return summaryContextTokens(
             summary +
@@ -597,11 +808,25 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) 
                 omRuntime.isMemoryEnabled(ctx) ? projection.reflections : [],
                 omRuntime.isMemoryEnabled(ctx) ? projection.observations : [],
                 renderOptionsFromConfig(omRuntime.config),
+                budgetRenderContext,
               ),
           );
         },
       });
       if (!pressure.ok) {
+        // On overflow, cancelling here leaves the same oversized context for the
+        // retry. Delegate to Pi, which can split the turn at assistant cut points
+        // and reads raw messages (#215).
+        if (event.reason === "overflow") {
+          trace("before_compact.yield_to_pi_overflow", { reason: `pressure_${pressure.reason}` });
+          noteYieldToPiSummarizer(omRuntime, ctx, `pressure_${pressure.reason}_overflow`);
+          ctx.ui?.notify?.(
+            "blackhole: no safe fitting raw tail; yielding this compaction to Pi's summarizer to recover.",
+            "warning",
+          );
+          omRuntime.lastCompactCancelled = false;
+          return;
+        }
         trace("before_compact.cancel", { reason: pressure.reason });
         ctx.ui?.notify?.(
           "blackhole: context pressure fallback deferred; no safe fitting raw tail or capacity is unknown.",
@@ -623,6 +848,35 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) 
       }
     }
 
+    // A cut that selects nothing cannot move firstKept: the same summary and
+    // the same raw tail would be written again. On overflow, no amount of
+    // re-summarizing helps — yield to Pi, which can split the turn and reads
+    // the raw messages. Otherwise keep the active window intact and wait for
+    // an observed/turn boundary instead of writing a no-op compaction (#215).
+    if (
+      effectiveTailBehavior === "unobserved" &&
+      !ownCut.compactAll &&
+      ownCut.selectedIds.length === 0
+    ) {
+      if (allowIntraTurnCut) {
+        trace("before_compact.yield_to_pi_overflow", { reason: "no_unobserved_progress" });
+        noteYieldToPiSummarizer(omRuntime, ctx, "unobserved_no_progress_overflow");
+        ctx.ui?.notify?.(
+          "blackhole: no observed cut can free space inside the active turn; yielding this compaction to Pi's summarizer to recover.",
+          "warning",
+        );
+        omRuntime.lastCompactCancelled = false;
+        return;
+      }
+      trace("before_compact.cancel", { reason: "no_unobserved_progress" });
+      ctx.ui?.notify?.(
+        "blackhole: unobserved tail preserved; no newly observed content can be summarized yet, keeping the active window intact.",
+        "warning",
+      );
+      omRuntime.lastCompactCancelled = true;
+      return { cancel: true };
+    }
+
     trace("before_compact.proceeding", {
       messageCount: ownCut.messages.length,
       firstKeptEntryId: ownCut.firstKeptEntryId,
@@ -638,25 +892,8 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) 
     // Recall numbers messages across the whole session file (all windows,
     // all branches); the selected window is zero-based. Map each selected
     // entry id to its global index so emitted (#N) refs resolve via recall.
-    // Primary source is the in-memory tree (file order, synchronously
-    // persisted); the session file is the fallback. convertToLlm is
-    // elementwise (drops/replaces per message, order preserved), so align by
-    // converting singletons — never by position.
-    let globalIndexById: Map<string, number> | undefined;
-    try {
-      const all = (ctx as any)?.sessionManager?.getEntries?.();
-      if (Array.isArray(all)) globalIndexById = buildGlobalIndexById(all);
-    } catch {
-      globalIndexById = undefined;
-    }
-    if (!globalIndexById) {
-      try {
-        const sf = (ctx as any)?.sessionManager?.getSessionFile?.();
-        if (typeof sf === "string" && sf) globalIndexById = loadGlobalIndexById(sf);
-      } catch {
-        globalIndexById = undefined;
-      }
-    }
+    // convertToLlm is elementwise (drops/replaces per message, order
+    // preserved), so align by converting singletons — never by position.
     const convertedWithIndices: Array<{ message: any; sourceIndex: number | undefined }> = [];
     for (let i = 0; i < agentMessages.length; i++) {
       let converted: any[];
@@ -822,13 +1059,6 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) 
           })(),
     });
 
-    let allEntries: any[] = [];
-    try {
-      const entries = ctx.sessionManager?.getEntries?.();
-      if (Array.isArray(entries)) allEntries = entries;
-    } catch {
-      // Omitted outputs remain generically recallable when an index is unproven.
-    }
     const retainedToolOutputProjection =
       effectiveTailBehavior === "unobserved" || pressureBridged
         ? undefined
@@ -875,14 +1105,40 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) 
         fullFoldAlways: omRuntime.config.fullFoldAlways,
         reflectionTimestamps: omRuntime.config.reflectionTimestamps,
         reflectionSupersedes: omRuntime.config.reflectionSupersedes,
+        renderObservation: renderBudgetObservation,
+        renderReflection: renderBudgetReflection,
       });
+      const finalAliases = assignAliasesForSelection(
+        memoryRenderEnvironment.aliasMap,
+        projection.reflections,
+        projection.observations,
+      );
+      const finalRenderContext = renderContextFor(memoryRenderEnvironment, finalAliases.byId);
       omContent = renderSummary(
         projection.reflections,
         projection.observations,
         renderOptionsFromConfig(omRuntime.config),
+        finalRenderContext,
       );
       omDetails = projection.details;
       omHasContent = projection.reflections.length > 0 || projection.observations.length > 0;
+      // #208: report priority reflections (e.g. active user restrictions)
+      // that could not fit the bounded pool, instead of silently evicting
+      // them behind newer ordinary reflections.
+      // Deliberately NOT counted into omHasContent below: a pointer-only
+      // note is not replacement content. With an empty VCC summary the
+      // empty-summary gates keep deferring (raw tail stays, restrictions
+      // included) or delegating to Pi's summarizer (which reads the raw
+      // restriction text); owning a compaction that replaces that text with
+      // a recall pointer would be the worse trade.
+      const overflowNote = priorityOverflowNote(projection.priorityOverflow);
+      if (overflowNote) {
+        trace("before_compact.reflection_priority_overflow", {
+          count: projection.priorityOverflow.length,
+          ids: projection.priorityOverflow.map((reflection) => reflection.id),
+        });
+        omContent += `\n\n${overflowNote}`;
+      }
     } else {
       omContent = renderSummary([], []);
     }
@@ -912,6 +1168,27 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) 
         estimated > window - reserve ||
         (summary.trim().length === 0 && !omHasContent)
       ) {
+        // An overflow request cannot be recovered by preserving the tail: the
+        // next request would fail again with the same context. Hand the
+        // compaction to Pi's native summarizer, which can split the active
+        // turn at assistant cut points and reads the raw (even unobserved)
+        // messages. Cancelling here leaves the session permanently over the
+        // window (#215).
+        if (event.reason === "overflow") {
+          trace("before_compact.yield_to_pi_overflow", {
+            reason: "unobserved_context_unavailable",
+            estimated,
+            window,
+            reserve,
+          });
+          noteYieldToPiSummarizer(omRuntime, ctx, "unobserved_context_unavailable_overflow");
+          ctx.ui?.notify?.(
+            "blackhole: active context exceeds the window; yielding this compaction to Pi's summarizer to recover.",
+            "warning",
+          );
+          omRuntime.lastCompactCancelled = false;
+          return;
+        }
         trace("before_compact.cancel", { reason: "unobserved_context_unavailable", estimated });
         ctx.ui?.notify?.(
           "blackhole: unobserved tail preserved; compaction deferred (no useful summary or insufficient known context capacity).",
@@ -935,6 +1212,7 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI, omRuntime: Runtime) 
       trace("before_compact.native_fallback", {
         reason: "empty_blackhole_summary",
       });
+      noteYieldToPiSummarizer(omRuntime, ctx, "empty_blackhole_summary");
       return;
     }
 

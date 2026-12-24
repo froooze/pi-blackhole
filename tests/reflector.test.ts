@@ -59,6 +59,44 @@ describe("V3 reflector agent", () => {
     expect(seenSessionId).toBe("session-abc");
   });
 
+  it("forwards cacheKey as the stream session id", async () => {
+    let seenSessionId: unknown;
+    const loop = fakeAgentLoop((_prompts, _context, config) => {
+      seenSessionId = config.sessionId;
+    });
+
+    await runReflector({ ...baseArgs, agentLoop: loop, cacheKey: "om:reflector:session-abc" });
+
+    expect(seenSessionId).toBe("om:reflector:session-abc");
+  });
+
+  it("prefers cacheKey over sessionId", async () => {
+    let seenSessionId: unknown;
+    const loop = fakeAgentLoop((_prompts, _context, config) => {
+      seenSessionId = config.sessionId;
+    });
+
+    await runReflector({
+      ...baseArgs,
+      agentLoop: loop,
+      sessionId: "raw-session",
+      cacheKey: "om:reflector:session-abc",
+    });
+
+    expect(seenSessionId).toBe("om:reflector:session-abc");
+  });
+
+  it("leaves sessionId unset when neither key is provided", async () => {
+    let seenSessionId: unknown = "sentinel";
+    const loop = fakeAgentLoop((_prompts, _context, config) => {
+      seenSessionId = config.sessionId;
+    });
+
+    await runReflector({ ...baseArgs, agentLoop: loop });
+
+    expect(seenSessionId).toBeUndefined();
+  });
+
   it("forwards cacheRetention to the agent loop config", async () => {
     let seenCacheRetention: unknown;
     const loop = fakeAgentLoop((_prompts, _context, config) => {
@@ -329,6 +367,49 @@ describe("V3 reflector agent", () => {
         timestamp: obsA.timestamp,
       },
     ]);
+  });
+
+  it("records the relevance marker on accepted proposals", async () => {
+    const content = "User decided: do not publish the test draft.";
+    const loop = fakeAgentLoop(async (_prompts, context) => {
+      await context.tools[0].execute("tool-1", {
+        reflections: [
+          {
+            content,
+            supportingObservationIds: ["aaaaaaaaaaaa"],
+            relevance: "critical",
+          },
+        ],
+        complete: true,
+      });
+    });
+
+    const result = await runReflector({ ...baseArgs, agentLoop: loop });
+
+    expect(result.reflections).toHaveLength(1);
+    expect(result.reflections[0]!.relevance).toBe("critical");
+  });
+
+  it("keeps a reflection whose relevance marker is invalid, without the marker", async () => {
+    const content = "User prefers source-backed memory.";
+    const loop = fakeAgentLoop(async (_prompts, context) => {
+      await context.tools[0].execute("tool-1", {
+        reflections: [
+          {
+            content,
+            supportingObservationIds: ["aaaaaaaaaaaa"],
+            relevance: "urgent",
+          },
+        ],
+        complete: true,
+      });
+    });
+
+    const result = await runReflector({ ...baseArgs, agentLoop: loop });
+
+    expect(result.reflections).toHaveLength(1);
+    expect(result.reflections[0]!.id).toBe(hashId(content));
+    expect(result.reflections[0]!.relevance).toBeUndefined();
   });
 
   it("rejects invented support ids and multiline content", async () => {

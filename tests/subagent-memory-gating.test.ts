@@ -18,7 +18,9 @@ import {
   ROOT_SESSIONS_ENV,
   readRootSessionIds,
   resetSubagentDetectorState,
+  type SubagentContextLike,
 } from "../src/core/subagent-detector.js";
+import { assertSafeTestAgentDir, isSafeTestAgentDir } from "./agent-dir-guard.js";
 
 // Config and debug log both resolve through getAgentDir(); point them at a
 // scratch dir so a fresh Runtime reads a real file instead of the user's.
@@ -75,6 +77,7 @@ beforeEach(() => {
   // host and the on-disk config resolve to the same place.
   scratch.dir =
     process.env.PI_CODING_AGENT_DIR ?? mkdtempSync(join(tmpdir(), "pi-blackhole-gating-"));
+  assertSafeTestAgentDir(scratch.dir);
   delete process.env.PI_BLACKHOLE_DEBUG_LOG;
 });
 
@@ -86,7 +89,9 @@ afterEach(() => {
   delete process.env.PI_BLACKHOLE_MEMORY;
   delete process.env.PI_BLACKHOLE_DEBUG_LOG;
   flushDebugLog();
-  rmSync(scratch.dir, { recursive: true, force: true });
+  if (isSafeTestAgentDir(scratch.dir)) {
+    rmSync(scratch.dir, { recursive: true, force: true });
+  }
   vi.restoreAllMocks();
 });
 
@@ -175,6 +180,23 @@ describe("Runtime.isMemoryEnabled", () => {
 
     expect(getEntries).toHaveBeenCalledTimes(1);
   });
+
+  it("does not throw when the ctx was invalidated by a session replacement", () => {
+    const runtime = new Runtime();
+    runtime.config.memory = true;
+    runtime.config.subagentMemory = "off";
+    // Pi reports an invalidated session by throwing on every session-bound
+    // accessor; the footer polls this gate once a second through a captured ctx.
+    const stale: SubagentContextLike = {
+      get sessionManager(): never {
+        throw new Error(
+          "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload().",
+        );
+      },
+    };
+
+    expect(() => runtime.isMemoryEnabled(stale)).not.toThrow();
+  });
 });
 
 describe("consolidation trigger wiring", () => {
@@ -186,6 +208,8 @@ describe("consolidation trigger wiring", () => {
       isConsolidationRetryGated: vi.fn(() => false),
       isMemoryEnabled: vi.fn(() => false),
       noteSubagentMemorySkip: vi.fn(),
+      isConsolidationShutdownSuppressed: vi.fn(() => false),
+      cancelPendingConsolidationRecheck: vi.fn(),
       launchConsolidationTask: vi.fn(),
     } as any;
     const { pi, fire } = makePi();

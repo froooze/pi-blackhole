@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { compile } from "../src/core/summarize.js";
 import { formatFileList } from "../src/extract/files.js";
+import { MAX_GOALS } from "../src/extract/goals.js";
 import { userMsg } from "./vcc-fixtures.js";
 
 describe("vcc-summarize robust merging and stripping", () => {
@@ -20,9 +21,11 @@ describe("vcc-summarize robust merging and stripping", () => {
       expect(r).toContain("file1.ts");
     });
 
-    it("caps Session Goal at 8 items, preserving first goals at top", () => {
-      // 7 prev goals + 1 fresh = 8; slice(0, CAP) keeps original goals first
-      const goals = Array.from({ length: 7 }, (_, i) => `- Goal ${i}`).join("\n");
+    it("rotates Session Goal past the cap so new goals are never frozen out", () => {
+      // Regression: the section used to keep the first 8 lines, so once full
+      // every later goal (a rename, a new phase) was truncated away forever
+      // and the same stale goals were re-injected after every compaction.
+      const goals = Array.from({ length: MAX_GOALS }, (_, i) => `- Goal ${i}`).join("\n");
       const previousSummary = `[Session Goal]\n${goals}\n\n---\n\n[user]\ninit`;
       const r = compile({
         messages: [userMsg("Goal: Final Step")],
@@ -30,12 +33,132 @@ describe("vcc-summarize robust merging and stripping", () => {
       });
       const headerPart = r.split("\n\n---\n\n")[0];
       const lines = headerPart.split("\n").filter((l) => l.startsWith("- "));
-      expect(lines.length).toBe(8);
-      // First item is from previous (preserved)
-      expect(lines[0]).toBe("- Goal 0");
-      // Last item is the fresh one (appended)
+      expect(lines.length).toBe(MAX_GOALS);
+      // Oldest goal is displaced by the fresh one
+      expect(lines).not.toContain("- Goal 0");
+      // Newest goal survives the cap
       expect(lines[lines.length - 1]).toContain("Final Step");
       expect(lines[lines.length - 1]).toMatch(/\(#0\)$/);
+    });
+
+    it("keeps a scope-change marker attached to the goals it labels", () => {
+      const goals = Array.from({ length: MAX_GOALS }, (_, i) => `- Goal ${i}`).join("\n");
+      const previousSummary = `[Session Goal]\n- [Scope change] (#1)\n${goals}\n\n---\n\n[user]\ninit`;
+      const r = compile({
+        messages: [userMsg("Goal: Final Step")],
+        previousSummary,
+      });
+      const lines = r
+        .split("\n\n---\n\n")[0]
+        .split("\n")
+        .filter((l) => l.startsWith("- "));
+      // MAX_GOALS goals retained plus the marker that labels them; the marker
+      // must not be cut off while its goals survive.
+      expect(lines).toContain("- [Scope change] (#1)");
+      expect(lines).not.toContain("- Goal 0");
+      expect(lines.length).toBe(MAX_GOALS + 1);
+    });
+
+    it("promotes a goal re-asked in the fresh window before applying the cap", () => {
+      const goals = Array.from({ length: MAX_GOALS }, (_, i) => `- Goal ${i + 1}`).join("\n");
+      const previousSummary = `[Session Goal]\n${goals}\n\n---\n\n[user]\ninit`;
+      const r = compile({
+        messages: [userMsg("Goal 1\nNew Goal")],
+        previousSummary,
+      });
+      const lines = r
+        .split("\n\n---\n\n")[0]
+        .split("\n")
+        .filter((l) => l.startsWith("- "));
+      // Goal 1 was the oldest line; re-asking it moves it to the recent end so
+      // the cap drops Goal 2 instead of the goal the user just repeated.
+      expect(lines).toContain("- Goal 1 (#0)");
+      expect(lines[lines.length - 1]).toBe("- New Goal (#0)");
+      expect(lines).not.toContain("- Goal 2");
+    });
+
+    it("keeps distinct scope-change markers when their goals survive", () => {
+      const previousSummary = [
+        "[Session Goal]",
+        "- [Scope change] (#1)",
+        "- Goal A1",
+        "- Goal A2",
+        "- [Scope change] (#2)",
+        "- Goal B1",
+        "- Goal B2",
+        "",
+        "---",
+        "",
+        "[user]",
+        "init",
+      ].join("\n");
+      const r = compile({
+        messages: [userMsg("Goal: Final Step")],
+        previousSummary,
+      });
+      const section = r.split("\n\n---\n\n")[0];
+      expect(section).toContain("- [Scope change] (#1)");
+      expect(section).toContain("- [Scope change] (#2)");
+
+      // Each marker must stay immediately above the block it labels.
+      const lines = section.split("\n");
+      const marker1 = lines.indexOf("- [Scope change] (#1)");
+      const goalA1 = lines.indexOf("- Goal A1");
+      const goalA2 = lines.indexOf("- Goal A2");
+      const marker2 = lines.indexOf("- [Scope change] (#2)");
+      const goalB1 = lines.indexOf("- Goal B1");
+      const goalB2 = lines.indexOf("- Goal B2");
+      expect(marker1).toBeGreaterThanOrEqual(0);
+      expect(goalA1).toBeGreaterThan(marker1);
+      expect(goalA2).toBeGreaterThan(goalA1);
+      expect(marker2).toBeGreaterThan(goalA2);
+      expect(goalB1).toBeGreaterThan(marker2);
+      expect(goalB2).toBeGreaterThan(goalB1);
+    });
+
+    it("keeps a repeated scope-change marker before the goals it labels", () => {
+      // Re-compacting a window that contains an already-summarized scope
+      // change re-emits the same marker line. The fresh copy must not displace
+      // the earlier marker past goals that the marker still labels.
+      const previousSummary = [
+        "[Session Goal]",
+        "- [Scope change] (#1)",
+        "- Actually, pivot to goal D (#1)",
+        "- Follow-up goal from message two",
+        "",
+        "---",
+        "",
+        "[user]",
+        "init",
+      ].join("\n");
+      const r = compile({
+        messages: [userMsg("founding goal"), userMsg("Actually, pivot to goal D")],
+        previousSummary,
+      });
+      const lines = r
+        .split("\n\n---\n\n")[0]
+        .split("\n")
+        .filter((l) => l.startsWith("- "));
+      const marker = lines.indexOf("- [Scope change] (#1)");
+      const repeatedGoal = lines.indexOf("- Actually, pivot to goal D (#1)");
+      const olderGoal = lines.indexOf("- Follow-up goal from message two");
+      expect(marker).toBeGreaterThanOrEqual(0);
+      expect(repeatedGoal).toBeGreaterThan(marker);
+      expect(olderGoal).toBeGreaterThan(marker);
+      // The duplicate marker still collapses to one line.
+      expect(lines.filter((l) => l === "- [Scope change] (#1)")).toHaveLength(1);
+    });
+
+    it("does not strip (#N) suffixes from non-goal sections", () => {
+      const previousSummary =
+        "[User Preferences]\n- Track (#1)\n- Track (#2)\n\n---\n\n[user]\ninit";
+      const r = compile({
+        messages: [userMsg("I prefer dark mode")],
+        previousSummary,
+      });
+      const section = r.split("\n\n---\n\n")[0];
+      expect(section).toContain("- Track (#1)");
+      expect(section).toContain("- Track (#2)");
     });
 
     it("caps Commits at 8 items", () => {
@@ -213,7 +336,11 @@ describe("vcc-summarize robust merging and stripping", () => {
       const r = compile({ messages: [userMsg("next")], previousSummary: prev });
       expect(r).not.toContain("## Reflections");
       const parts = r.split("\n\n---\n\n");
-      expect(parts.length).toBeLessThanOrEqual(2);
+      // Header block + fresh transcript + recall note. Before #216 the
+      // headerless fresh transcript was dropped, hiding this third part.
+      expect(parts).toHaveLength(3);
+      expect(parts[1]).toContain("next");
+      expect(r).not.toContain("---\n\n---");
     });
 
     it("strips OM content when only Reflections exist", () => {
@@ -302,6 +429,25 @@ describe("vcc-summarize robust merging and stripping", () => {
       expect(r).toContain("- Goal");
       expect(r).toContain("substantial");
     });
+
+    it("does not promote a header-shaped line inside a headerless transcript", () => {
+      const prev = [
+        "[user]",
+        "quoted summary:",
+        "[Session Goal]",
+        "- embedded goal that is transcript content",
+        "",
+        "[assistant]",
+        "noted",
+      ].join("\n");
+      const r = compile({
+        messages: [userMsg("continue the work")],
+        previousSummary: prev,
+      });
+      const headerPart = r.split("\n\n---\n\n")[0];
+      expect(headerPart).not.toContain("embedded goal");
+      expect(r).toContain("embedded goal");
+    });
   });
 
   describe("Files And Changes merge vs wrapped / hand-written previous summaries (#105)", () => {
@@ -325,11 +471,15 @@ describe("vcc-summarize robust merging and stripping", () => {
         cwd: "/repo",
       });
       // paths render cwd-relative, one per line under a counted header
-      expect(r).toContain("Modified (2):");
-      expect(r).toContain("src/real.ts");
-      expect(r).toContain("src/other.ts");
-      expect(r).not.toContain("/repo/");
-      expect(r).not.toContain("hand-written prose");
+      const filesSection = r.split("\n\n---\n\n")[0];
+      expect(filesSection).toContain("Modified (2):");
+      expect(filesSection).toContain("src/real.ts");
+      expect(filesSection).toContain("src/other.ts");
+      expect(filesSection).not.toContain("/repo/");
+      expect(filesSection).not.toContain("hand-written prose");
+      // The headerless pi-native summary is previous context, so it survives
+      // as transcript instead of being silently dropped (#216).
+      expect(r).toContain("hand-written prose");
     });
 
     it("keeps every fresh file when the fresh Files section wraps across lines", () => {
